@@ -1,0 +1,6 @@
+/target
+.env
+runs/
+*.swp
+*.jsonl
+out*.txt

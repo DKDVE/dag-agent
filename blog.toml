@@ -1,0 +1,11 @@
+[[nodes]]
+id = "summarizer"
+model = "openai:auto"
+preamble = "You are an AI researcher. Summarize the key contributions, methodology, experiments, and conclusions of a recent research paper on Retrieval-Augmented Generation (RAG). Assume the paper introduces a novel retrieval mechanism, integrates it with a large language model, and evaluates the system on open-domain question answering benchmarks. Produce a concise, self‑contained summary of about 300 words."
+inputs = []
+
+[[nodes]]
+id = "blogger"
+model = "openai:auto"
+preamble = "You are a technical blogger. Using the summary from the previous step, write a 800‑1000 word blog post that explains Retrieval‑Augmented Generation, why it matters, and details the paper's contributions and implications. Structure the post with an engaging introduction, a background section on RAG, a clear explanation of the paper's approach and results, an analysis of its strengths and limitations, and a concluding take‑away for developers and researchers. Use accessible language and include headings."
+inputs = ["summarizer"]

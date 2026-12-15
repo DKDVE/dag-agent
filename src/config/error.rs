@@ -1,0 +1,72 @@
+//! Errors produced while loading and validating a pipeline configuration.
+
+use std::path::PathBuf;
+
+use thiserror::Error;
+
+/// Reasons a pipeline configuration can fail to load.
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    /// The configuration file could not be read.
+    #[error("failed to read config file `{}`", path.display())]
+    Io {
+        /// Path of the file that could not be read.
+        path: PathBuf,
+        /// Underlying I/O error.
+        source: std::io::Error,
+    },
+
+    /// The configuration file is not valid TOML or does not match the schema.
+    #[error("failed to parse config file `{}`", path.display())]
+    Parse {
+        /// Path of the file that could not be parsed.
+        path: PathBuf,
+        /// Underlying TOML error, boxed to keep the `Result` small.
+        source: Box<toml::de::Error>,
+    },
+
+    /// A generated pipeline has no nodes.
+    #[error("pipeline has no nodes")]
+    Empty,
+
+    /// A generated pipeline has more nodes than the planner allows.
+    #[error("planner returned {count} nodes; maximum is {max}")]
+    TooManyNodes {
+        /// Number of nodes in the pipeline.
+        count: usize,
+        /// Largest number of nodes allowed.
+        max: usize,
+    },
+
+    /// Two or more nodes share the same ID.
+    #[error("duplicate node ID `{id}`")]
+    DuplicateNodeId {
+        /// The repeated ID.
+        id: String,
+    },
+
+    /// A node's model is not of the form `openai:<model-name>`.
+    #[error("node `{node}`: unsupported model prefix `{prefix}` (expected 'openai:')")]
+    ValidationError {
+        /// Node with the invalid model.
+        node: String,
+        /// Text before the first colon, or the whole model string if it has none.
+        prefix: String,
+    },
+
+    /// A node lists an input that is not the ID of any node.
+    #[error("node `{node}` references unknown input `{input}`")]
+    UnknownInput {
+        /// Node containing the bad reference.
+        node: String,
+        /// The ID that does not exist.
+        input: String,
+    },
+
+    /// The node inputs form a cycle, so no execution order exists.
+    #[error("cycle detected: {}", path.join(" -> "))]
+    CycleDetected {
+        /// Node IDs along the cycle in data-flow order; first and last are equal.
+        path: Vec<String>,
+    },
+}

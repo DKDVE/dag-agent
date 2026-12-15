@@ -1,0 +1,174 @@
+//! Tests of the `--validate` and `--diff` flags, run against the built binary.
+
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+/// Runs the binary without an API key, so a live LLM call could not succeed.
+fn run<S: AsRef<OsStr>>(args: &[S]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_dag-agent"))
+        .args(args)
+        .env_remove("FREELLMAPI_API_KEY")
+        .output()
+        .unwrap()
+}
+
+fn stdout(output: &Output) -> &str {
+    std::str::from_utf8(&output.stdout).unwrap()
+}
+
+fn stderr(output: &Output) -> &str {
+    std::str::from_utf8(&output.stderr).unwrap()
+}
+
+/// Runs `--validate` on a pipeline of nodes given as `(id, inputs)`.
+fn validate(nodes: &[(&str, &[&str])]) -> Output {
+    let toml: String = nodes
+        .iter()
+        .map(|(id, inputs)| {
+            format!(
+                "[[nodes]]\nid = \"{id}\"\nmodel = \"openai:auto\"\n\
+                 preamble = \"p\"\ninputs = {inputs:?}\n"
+            )
+        })
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("pipeline.toml");
+    std::fs::write(&config, toml).unwrap();
+    run(&[
+        OsStr::new("--validate"),
+        OsStr::new("--config"),
+        config.as_os_str(),
+    ])
+}
+
+/// Writes a cache file with one line per `(key, node_id, response)`.
+fn write_cache(dir: &Path, name: &str, entries: &[(&str, &str, &str)]) -> PathBuf {
+    let lines: String = entries
+        .iter()
+        .map(|(key, node_id, response)| {
+            let entry = serde_json::json!({
+                "key": key,
+                "node_id": node_id,
+                "response": response,
+                "ts": name, // Differs between files, and must be ignored.
+            });
+            format!("{entry}\n")
+        })
+        .collect();
+    let path = dir.join(name);
+    std::fs::write(&path, lines).unwrap();
+    path
+}
+
+/// Runs `--diff` on two cache files with the given entries.
+fn diff(old: &[(&str, &str, &str)], new: &[(&str, &str, &str)]) -> Output {
+    let dir = tempfile::tempdir().unwrap();
+    let old = write_cache(dir.path(), "old.jsonl", old);
+    let new = write_cache(dir.path(), "new.jsonl", new);
+    run(&[OsStr::new("--diff"), old.as_os_str(), new.as_os_str()])
+}
+
+#[test]
+fn validate_prints_plan() {
+    let output = validate(&[
+        ("critic", &["writer"]),
+        ("researcher", &[]),
+        ("writer", &["researcher"]),
+    ]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        "Layer 1: researcher\nLayer 2: writer\nLayer 3: critic\n\
+         Parallelism: max 1 node per layer\nTotal nodes: 3\n"
+    );
+}
+
+#[test]
+fn validate_prints_parallel_nodes_on_one_line() {
+    let output = validate(&[("a", &[]), ("b", &[]), ("c", &["a", "b"])]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        "Layer 1: a, b\nLayer 2: c\n\
+         Parallelism: max 2 nodes per layer\nTotal nodes: 3\n"
+    );
+}
+
+#[test]
+fn validate_rejects_cycle() {
+    let output = validate(&[("a", &["b"]), ("b", &["a"])]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(stdout(&output), "");
+    let stderr = stderr(&output);
+    assert!(stderr.contains("cycle"), "{stderr}");
+    assert!(stderr.contains("a -> b -> a"), "{stderr}");
+}
+
+#[test]
+fn diff_prints_changed_response() {
+    let output = diff(
+        &[
+            ("k1", "researcher", "same\n"),
+            ("k2", "writer", "one\ntwo\nthree\n"),
+        ],
+        &[
+            ("k1", "researcher", "same\n"),
+            ("k2", "writer", "one\n2\nthree\n"),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        "--- writer (run 1)\n+++ writer (run 2)\n\
+         @@ -1,3 +1,3 @@\n one\n-two\n+2\n three\n"
+    );
+}
+
+#[test]
+fn diff_prints_removed_and_added_nodes() {
+    let output = diff(
+        &[("k1", "researcher", "r"), ("k2", "writer", "w")],
+        &[("k3", "critic", "c"), ("k1", "researcher", "r")],
+    );
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "  removed: writer\n+ added: critic\n");
+}
+
+#[test]
+fn diff_of_same_responses_is_empty() {
+    // The last line of a repeated key wins, and the order does not matter.
+    let output = diff(
+        &[("k1", "a", "old"), ("k2", "b", "b"), ("k1", "a", "new")],
+        &[("k2", "b", "b"), ("k1", "a", "new")],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "");
+}
+
+#[test]
+fn diff_reports_malformed_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bad.jsonl");
+    std::fs::write(&path, "{\"key\":\"k\n").unwrap();
+    let output = run(&[OsStr::new("--diff"), path.as_os_str(), path.as_os_str()]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("bad.jsonl:1"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn conflicting_flags_are_rejected() {
+    let config = ["--config", "pipeline.toml"];
+    for args in [
+        &["--validate", "--replay"][..],
+        &["--diff", "a", "b"],
+        &["--diff", "a", "b", "--validate"],
+    ] {
+        let output = run(&[args, &config].concat());
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+    }
+}

@@ -1,0 +1,126 @@
+//! Tests for the node executors. None of them call an LLM.
+
+use std::collections::HashMap;
+
+use dag_agent::config::{AgentSpec, Dag, NodeBudget, NodeSpec, ToolSpec};
+use dag_agent::engine::{execute, topological_sort, NodeError, NodeExecutor};
+use dag_agent::nodes::{parse_model, MockNodeExecutor, RigNodeExecutor};
+
+fn node(model: &str) -> NodeSpec {
+    NodeSpec {
+        id: "node".into(),
+        agent: AgentSpec {
+            model: model.into(),
+            preamble: "p".into(),
+            tools: vec![],
+        },
+        inputs: vec![],
+        budget: NodeBudget::default(),
+    }
+}
+
+#[tokio::test]
+async fn mock_returns_expected_string_for_each_node() {
+    let dag = Dag::from_toml(concat!(env!("CARGO_MANIFEST_DIR"), "/pipeline.toml")).unwrap();
+    let expected = [
+        ("researcher", "notes"),
+        ("writer", "draft"),
+        ("critic", "critique"),
+    ];
+    let executor = MockNodeExecutor::new(expected);
+
+    let layers = topological_sort(&dag.nodes).unwrap();
+    let outputs = execute(&layers, &executor).await.unwrap();
+
+    let outputs: Vec<(&str, &str)> = outputs
+        .iter()
+        .map(|o| (o.node_id.as_str(), o.output.as_str()))
+        .collect();
+    assert_eq!(outputs, expected);
+}
+
+#[tokio::test]
+async fn mock_rejects_unknown_node() {
+    let executor = MockNodeExecutor::new([("other", "output")]);
+    let result = executor
+        .execute(&node("openai:auto"), &HashMap::new())
+        .await;
+    assert_eq!(
+        result,
+        Err(NodeError::ValidationError(
+            "no mock response for node `node`".into()
+        ))
+    );
+}
+
+#[test]
+fn parses_openai_models() {
+    assert_eq!(parse_model("openai:auto"), Ok("auto"));
+    assert_eq!(
+        parse_model("openai:mistral-small-3.2-24b"),
+        Ok("mistral-small-3.2-24b")
+    );
+    // Only the first colon separates the provider from the model.
+    assert_eq!(parse_model("openai:llama3:8b"), Ok("llama3:8b"));
+}
+
+#[test]
+fn rejects_other_providers() {
+    for model in ["ollama:llama3", "gemini:flash", "OpenAI:auto", "auto", ""] {
+        assert_eq!(
+            parse_model(model),
+            Err(NodeError::ProviderError("unsupported provider".into())),
+            "{model:?}"
+        );
+    }
+}
+
+#[test]
+fn rejects_empty_model_name() {
+    assert!(matches!(
+        parse_model("openai:"),
+        Err(NodeError::ValidationError(_))
+    ));
+}
+
+#[tokio::test]
+async fn rig_rejects_unsupported_provider() {
+    let result = RigNodeExecutor::new()
+        .execute(&node("ollama:llama3"), &HashMap::new())
+        .await;
+    assert_eq!(
+        result,
+        Err(NodeError::ProviderError("unsupported provider".into()))
+    );
+}
+
+#[tokio::test]
+async fn rig_rejects_tools_without_implementation() {
+    let mut spec = node("openai:auto");
+    spec.agent.tools.push(ToolSpec {
+        name: "search".into(),
+        description: "Search the web".into(),
+    });
+    let result = RigNodeExecutor::new().execute(&spec, &HashMap::new()).await;
+    assert_eq!(
+        result,
+        Err(NodeError::ValidationError(
+            "tool `search` has no implementation".into()
+        ))
+    );
+}
+
+#[tokio::test]
+async fn rig_reports_missing_api_key() {
+    // No other test reads this variable.
+    std::env::remove_var("FREELLMAPI_API_KEY");
+    let result = RigNodeExecutor::new()
+        .execute(&node("openai:auto"), &HashMap::new())
+        .await;
+    assert_eq!(
+        result,
+        Err(NodeError::ProviderError(
+            "environment variable FREELLMAPI_API_KEY is not set".into()
+        ))
+    );
+}

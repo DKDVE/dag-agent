@@ -1,0 +1,17 @@
+[[nodes]]
+id = "researcher"
+model = "openai:auto"
+preamble = "You are a research assistant. Summarize the topic of how rust can be useful for AI related workflows."
+inputs = []
+
+[[nodes]]
+id = "writer"
+model = "openai:auto"
+preamble = "You are a technical writer. Use the research to draft an article."
+inputs = ["researcher"]
+
+[[nodes]]
+id = "critic"
+model = "openai:auto"
+preamble = "You are a harsh editor. Critique the draft."
+inputs = ["writer"]
