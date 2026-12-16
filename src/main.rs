@@ -18,6 +18,7 @@ use dag_agent::engine::{self, NodeOutput};
 use dag_agent::nodes::RigNodeExecutor;
 use dag_agent::planner::Planner;
 use dag_agent::replay::{CachedExecutor, ResponseCache};
+use dag_agent::state::RunContext;
 use dag_agent::ui::{self, UiOptions};
 
 const API_KEY_VAR: &str = "FREELLMAPI_API_KEY";
@@ -33,8 +34,12 @@ struct Cli {
     #[arg(long, required_unless_present = "diff")]
     config: Option<PathBuf>,
 
+    /// Path to a UTF-8 text document given to the nodes without inputs
+    #[arg(long)]
+    input: Option<PathBuf>,
+
     /// Check the pipeline and print its execution plan without running it
-    #[arg(long, conflicts_with_all = ["ui", "replay", "verbose", "cache"])]
+    #[arg(long, conflicts_with_all = ["input", "ui", "replay", "verbose", "cache"])]
     validate: bool,
 
     /// Compare the responses in two cache files; exits with 1 if they differ
@@ -42,7 +47,7 @@ struct Cli {
         long,
         num_args = 2,
         value_names = ["FILE1", "FILE2"],
-        conflicts_with_all = ["config", "validate", "ui", "replay", "verbose", "cache"]
+        conflicts_with_all = ["config", "input", "validate", "ui", "replay", "verbose", "cache"]
     )]
     diff: Option<Vec<PathBuf>>,
 
@@ -104,11 +109,15 @@ async fn main() -> anyhow::Result<ExitCode> {
     }
 
     let config = cli.config.context("--config is required")?;
+    let context = RunContext {
+        document: cli.input.as_deref().map(read_document).transpose()?,
+    };
     let cache_path = cli.cache.unwrap_or_else(|| default_cache_path("run"));
     if cli.ui {
         ui::run(UiOptions {
             config,
             cache: cache_path,
+            context,
         })
         .context("terminal UI failed")?;
         return Ok(ExitCode::SUCCESS);
@@ -133,17 +142,23 @@ async fn main() -> anyhow::Result<ExitCode> {
         Box::new(RigNodeExecutor::new()),
         ResponseCache::new(cache_path),
     );
-    let outputs = engine::execute(&layers, &executor)
+    let outputs = engine::execute(&layers, &executor, &context)
         .await
         .context("pipeline run failed")?;
 
     if cli.verbose {
-        write_trace(&mut io::stderr().lock(), &dag.nodes, &outputs)
+        write_trace(&mut io::stderr().lock(), &dag.nodes, &outputs, &context)
             .context("could not write to stderr")?;
     }
     write_final_outputs(&mut io::stdout().lock(), &dag.nodes, &outputs)
         .context("could not write to stdout")?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// Reads the source document passed with `--input`.
+fn read_document(path: &Path) -> anyhow::Result<String> {
+    fs::read_to_string(path)
+        .with_context(|| format!("could not read input document `{}`", path.display()))
 }
 
 /// Generates a pipeline for `goal`, prints it and saves it to `output`.
@@ -321,13 +336,18 @@ fn write_trace(
     writer: &mut impl Write,
     nodes: &[NodeSpec],
     outputs: &[NodeOutput],
+    context: &RunContext,
 ) -> io::Result<()> {
     for NodeOutput { node_id, output } in outputs {
         writeln!(writer, "=== node: {node_id} ===")?;
         let spec = nodes.iter().find(|node| node.id == *node_id);
         let inputs = spec.map_or(&[][..], |node| &node.inputs);
         if inputs.is_empty() {
-            writeln!(writer, "--- input: (none) ---")?;
+            let input = context
+                .document
+                .as_ref()
+                .map_or("(none)", |_| "(source document)");
+            writeln!(writer, "--- input: {input} ---")?;
         }
         for id in inputs {
             writeln!(writer, "--- input: {id} ---")?;

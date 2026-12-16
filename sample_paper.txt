@@ -1,0 +1,1 @@
+RAG systems improve retrieval accuracy by combining vector search with reranking. In our experiments on the MS MARCO dataset, adding a cross-encoder reranker improved nDCG@10 by 12.3% over baseline BM25.

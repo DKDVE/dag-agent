@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 use crate::config::NodeSpec;
 use crate::engine::{NodeError, NodeExecutor};
 use crate::nodes::format_inputs;
+use crate::state::RunContext;
 
 pub use error::ReplayError;
 
@@ -48,13 +49,22 @@ impl ResponseCache {
         Self { path }
     }
 
-    /// Returns the cache key for a node, its input and its agent settings: the
-    /// hex-encoded SHA-256 of `node_id|input|model|preamble|max_tokens`.
+    /// Returns the cache key for a node, its input, its agent settings and the
+    /// run's source document: the hex-encoded SHA-256 of
+    /// `node_id|input|model|preamble|max_tokens`, followed by `|` and the
+    /// hex-encoded SHA-256 of the document if there is one.
     ///
     /// Changing any of these gives a new key, so responses recorded before the
     /// change are no longer returned.
-    pub fn key(node_id: &str, input: &str, model: &str, preamble: &str, max_tokens: u32) -> String {
-        Sha256::new()
+    pub fn key(
+        node_id: &str,
+        input: &str,
+        model: &str,
+        preamble: &str,
+        max_tokens: u32,
+        document: Option<&str>,
+    ) -> String {
+        let mut hasher = Sha256::new()
             .chain_update(node_id)
             .chain_update("|")
             .chain_update(input)
@@ -63,11 +73,12 @@ impl ResponseCache {
             .chain_update("|")
             .chain_update(preamble)
             .chain_update("|")
-            .chain_update(max_tokens.to_string())
-            .finalize()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
+            .chain_update(max_tokens.to_string());
+        if let Some(document) = document {
+            hasher.update("|");
+            hasher.update(hex(&Sha256::digest(document)));
+        }
+        hex(&hasher.finalize())
     }
 
     /// Returns the latest response stored under `key`, or `None` on a miss.
@@ -122,6 +133,11 @@ impl ResponseCache {
     }
 }
 
+/// Returns `bytes` in lowercase hexadecimal.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 /// Puts a [`ResponseCache`] in front of another executor.
 pub struct CachedExecutor {
     inner: Box<dyn NodeExecutor>,
@@ -137,7 +153,7 @@ impl CachedExecutor {
 
 #[async_trait]
 impl NodeExecutor for CachedExecutor {
-    /// Returns the cached response for the node and its inputs. On a miss, runs
+    /// Returns the cached response for the node, its inputs and the document. On a miss, runs
     /// the inner executor and stores its response. Errors are not cached.
     ///
     /// # Errors
@@ -149,6 +165,7 @@ impl NodeExecutor for CachedExecutor {
         &self,
         spec: &NodeSpec,
         inputs: &HashMap<String, String>,
+        ctx: &RunContext,
     ) -> Result<String, NodeError> {
         let key = ResponseCache::key(
             &spec.id,
@@ -156,11 +173,12 @@ impl NodeExecutor for CachedExecutor {
             &spec.agent.model,
             &spec.agent.preamble,
             spec.budget.max_tokens,
+            ctx.document.as_deref(),
         );
         if let Some(cached) = self.cache.get(&key).await {
             return Ok(cached);
         }
-        let response = self.inner.execute(spec, inputs).await?;
+        let response = self.inner.execute(spec, inputs, ctx).await?;
         self.cache.put(&key, &spec.id, &response).await?;
         Ok(response)
     }
@@ -181,22 +199,33 @@ mod tests {
     fn key_is_sha256_of_all_fields() {
         // printf 'node|input|model|preamble|100' | sha256sum
         let expected = "b06a8d5ba2636b6a64d715eab56f6f21f0ce045ed3d30857a9061c5c80abeb2b";
-        let key = || ResponseCache::key("node", "input", "model", "preamble", 100);
+        let key = || ResponseCache::key("node", "input", "model", "preamble", 100, None);
         assert_eq!(key(), expected);
         assert_eq!(key(), expected);
     }
 
     #[test]
     fn key_differs_for_different_inputs() {
-        let key = |node_id, input| ResponseCache::key(node_id, input, "model", "preamble", 100);
+        let key =
+            |node_id, input| ResponseCache::key(node_id, input, "model", "preamble", 100, None);
         assert_ne!(key("node", "input"), key("node", "other"));
         assert_ne!(key("node", "input"), key("other", "input"));
     }
 
     #[test]
     fn key_differs_for_different_preambles() {
-        let key = |preamble| ResponseCache::key("node", "input", "model", preamble, 100);
+        let key = |preamble| ResponseCache::key("node", "input", "model", preamble, 100, None);
         assert_ne!(key("preamble"), key("other"));
+    }
+
+    #[test]
+    fn key_differs_for_different_documents() {
+        let key =
+            |document| ResponseCache::key("node", "input", "model", "preamble", 100, document);
+        assert_eq!(key(Some("paper")), key(Some("paper")));
+        assert_ne!(key(Some("paper")), key(Some("other")));
+        assert_ne!(key(Some("paper")), key(None));
+        assert_ne!(key(Some("")), key(None));
     }
 
     #[tokio::test]

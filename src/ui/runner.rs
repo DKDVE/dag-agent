@@ -10,8 +10,9 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use crate::config::NodeSpec;
 use crate::engine::{self, EngineError, NodeError, NodeExecutor};
-use crate::nodes::format_inputs;
+use crate::nodes::{format_inputs, user_message};
 use crate::replay::{CachedExecutor, ResponseCache};
+use crate::state::RunContext;
 
 /// A change in the state of a run.
 #[derive(Debug)]
@@ -32,6 +33,7 @@ pub(super) enum Progress {
 pub(super) fn spawn(
     nodes: Vec<NodeSpec>,
     executor: Box<dyn NodeExecutor>,
+    ctx: Arc<RunContext>,
 ) -> UnboundedReceiver<Progress> {
     let (sender, receiver) = mpsc::unbounded_channel();
     tokio::spawn(async move {
@@ -39,15 +41,19 @@ pub(super) fn spawn(
             inner: executor,
             sender,
         };
-        let result = run(&nodes, &executor).await.map_err(|e| describe(&e));
+        let result = run(&nodes, &executor, &ctx).await.map_err(|e| describe(&e));
         executor.report(Progress::RunFinished(result));
     });
     receiver
 }
 
-async fn run(nodes: &[NodeSpec], executor: &dyn NodeExecutor) -> Result<(), EngineError> {
+async fn run(
+    nodes: &[NodeSpec],
+    executor: &dyn NodeExecutor,
+    ctx: &RunContext,
+) -> Result<(), EngineError> {
     let layers = engine::topological_sort(nodes)?;
-    engine::execute(&layers, executor).await?;
+    engine::execute(&layers, executor, ctx).await?;
     Ok(())
 }
 
@@ -95,13 +101,14 @@ impl NodeExecutor for ProgressExecutor {
         &self,
         spec: &NodeSpec,
         inputs: &HashMap<String, String>,
+        ctx: &RunContext,
     ) -> Result<String, NodeError> {
         self.report(Progress::Started {
             node_id: spec.id.clone(),
-            prompt: format_inputs(spec, inputs)?,
+            prompt: user_message(spec, inputs, ctx)?,
         });
         let started = Instant::now();
-        let result = self.inner.execute(spec, inputs).await;
+        let result = self.inner.execute(spec, inputs, ctx).await;
         self.report(Progress::Finished {
             node_id: spec.id.clone(),
             result: result.clone(),
@@ -127,6 +134,7 @@ impl NodeExecutor for RecordingExecutor {
         &self,
         spec: &NodeSpec,
         inputs: &HashMap<String, String>,
+        ctx: &RunContext,
     ) -> Result<String, NodeError> {
         let key = ResponseCache::key(
             &spec.id,
@@ -134,8 +142,9 @@ impl NodeExecutor for RecordingExecutor {
             &spec.agent.model,
             &spec.agent.preamble,
             spec.budget.max_tokens,
+            ctx.document.as_deref(),
         );
-        let response = self.inner.execute(spec, inputs).await?;
+        let response = self.inner.execute(spec, inputs, ctx).await?;
         self.cache.put(&key, &spec.id, &response).await?;
         Ok(response)
     }
@@ -151,6 +160,7 @@ impl NodeExecutor for OfflineExecutor {
         &self,
         _spec: &NodeSpec,
         _inputs: &HashMap<String, String>,
+        _ctx: &RunContext,
     ) -> Result<String, NodeError> {
         Err(NodeError::ProviderError(
             "no cached response for this input. Press r to run it live.".into(),

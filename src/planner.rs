@@ -5,6 +5,7 @@ use std::path::Path;
 
 use crate::config::{AgentSpec, ConfigError, Dag, NodeBudget, NodeSpec};
 use crate::engine::{NodeError, NodeExecutor};
+use crate::state::RunContext;
 
 /// Name of the planner's only input, which heads the goal in the user message.
 const GOAL_INPUT: &str = "goal";
@@ -20,7 +21,9 @@ Rules:
 - No cycles. At least one node with inputs = [].
 - Keep it to 2-5 nodes.
 - Preambles must be specific and actionable. Nodes see only their preamble and the outputs of their inputs, not the goal, so include every detail they need.
-- No user, text, files or web access are available at run time. Nodes with inputs = [] must work from their preamble and general knowledge alone: never refer to material that will be provided. If the goal itself contains the material, copy it into the preamble.
+- If the user mentions a document (paper, article, file), do NOT insert placeholders or invent content. Instead, write the preamble as if the document will be provided at runtime via --input. Example preamble: 'Summarize the attached research paper. Focus on the methodology and key findings. Write a 500-word blog post.'
+- Only nodes with inputs = [] are shown that document. A later node that needs details from it must get them from the outputs of its inputs.
+- No user, web access or other material is available at run time. Unless the goal mentions a document, nodes with inputs = [] must work from their preamble and general knowledge alone. If the goal itself contains the material, copy it into the preamble.
 - Budgets are optional (defaults apply).
 - Do not give nodes tools.
 
@@ -81,7 +84,10 @@ impl Planner {
             budget: NodeBudget::default(),
         };
         let inputs = HashMap::from([(GOAL_INPUT.to_owned(), goal.to_owned())]);
-        let response = self.executor.execute(&spec, &inputs).await?;
+        let response = self
+            .executor
+            .execute(&spec, &inputs, &RunContext::default())
+            .await?;
         Ok(extract_toml(&response))
     }
 

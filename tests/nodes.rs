@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use dag_agent::config::{AgentSpec, Dag, NodeBudget, NodeSpec, ToolSpec};
 use dag_agent::engine::{execute, topological_sort, NodeError, NodeExecutor};
 use dag_agent::nodes::{parse_model, MockNodeExecutor, RigNodeExecutor};
+use dag_agent::state::RunContext;
 
 fn node(model: &str) -> NodeSpec {
     NodeSpec {
@@ -30,7 +31,9 @@ async fn mock_returns_expected_string_for_each_node() {
     let executor = MockNodeExecutor::new(expected);
 
     let layers = topological_sort(&dag.nodes).unwrap();
-    let outputs = execute(&layers, &executor).await.unwrap();
+    let outputs = execute(&layers, &executor, &RunContext::default())
+        .await
+        .unwrap();
 
     let outputs: Vec<(&str, &str)> = outputs
         .iter()
@@ -40,10 +43,34 @@ async fn mock_returns_expected_string_for_each_node() {
 }
 
 #[tokio::test]
+async fn mock_output_includes_document_for_root_nodes_only() {
+    let mut child = node("openai:auto");
+    child.id = "child".into();
+    child.inputs = vec!["node".into()];
+    let nodes = [node("openai:auto"), child];
+    let executor = MockNodeExecutor::new([("node", "summary"), ("child", "post")]);
+    let ctx = RunContext {
+        document: Some("Attention is all you need.".into()),
+    };
+
+    let layers = topological_sort(&nodes).unwrap();
+    let outputs = execute(&layers, &executor, &ctx).await.unwrap();
+    assert_eq!(
+        outputs[0].output,
+        "summary\n\nSource document:\nAttention is all you need."
+    );
+    assert_eq!(outputs[1].output, "post");
+}
+
+#[tokio::test]
 async fn mock_rejects_unknown_node() {
     let executor = MockNodeExecutor::new([("other", "output")]);
     let result = executor
-        .execute(&node("openai:auto"), &HashMap::new())
+        .execute(
+            &node("openai:auto"),
+            &HashMap::new(),
+            &RunContext::default(),
+        )
         .await;
     assert_eq!(
         result,
@@ -86,7 +113,11 @@ fn rejects_empty_model_name() {
 #[tokio::test]
 async fn rig_rejects_unsupported_provider() {
     let result = RigNodeExecutor::new()
-        .execute(&node("ollama:llama3"), &HashMap::new())
+        .execute(
+            &node("ollama:llama3"),
+            &HashMap::new(),
+            &RunContext::default(),
+        )
         .await;
     assert_eq!(
         result,
@@ -101,7 +132,9 @@ async fn rig_rejects_tools_without_implementation() {
         name: "search".into(),
         description: "Search the web".into(),
     });
-    let result = RigNodeExecutor::new().execute(&spec, &HashMap::new()).await;
+    let result = RigNodeExecutor::new()
+        .execute(&spec, &HashMap::new(), &RunContext::default())
+        .await;
     assert_eq!(
         result,
         Err(NodeError::ValidationError(
@@ -115,7 +148,11 @@ async fn rig_reports_missing_api_key() {
     // No other test reads this variable.
     std::env::remove_var("FREELLMAPI_API_KEY");
     let result = RigNodeExecutor::new()
-        .execute(&node("openai:auto"), &HashMap::new())
+        .execute(
+            &node("openai:auto"),
+            &HashMap::new(),
+            &RunContext::default(),
+        )
         .await;
     assert_eq!(
         result,

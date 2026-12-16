@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use futures::future::join_all;
 
 use crate::config::NodeSpec;
+use crate::state::RunContext;
 
 pub use error::{EngineError, NodeError};
 
@@ -17,11 +18,13 @@ pub use error::{EngineError, NodeError};
 pub trait NodeExecutor: Send + Sync {
     /// Runs `spec` and returns its output.
     ///
-    /// `inputs` maps each ID in `spec.inputs` to the output of that node.
+    /// `inputs` maps each ID in `spec.inputs` to the output of that node. `ctx`
+    /// is the same for every node of a run.
     async fn execute(
         &self,
         spec: &NodeSpec,
         inputs: &HashMap<String, String>,
+        ctx: &RunContext,
     ) -> Result<String, NodeError>;
 }
 
@@ -125,8 +128,9 @@ fn find_cycle(
 /// Runs `layers` in order, with all nodes of a layer running concurrently.
 ///
 /// Each node receives the outputs of the nodes listed in its `inputs`, which
-/// may come from any earlier layer, and is limited to its `budget.timeout_ms`.
-/// Outputs are returned in layer order, regardless of which node finishes first.
+/// may come from any earlier layer, as well as `ctx`. It is limited to its
+/// `budget.timeout_ms`. Outputs are returned in layer order, regardless of which
+/// node finishes first.
 ///
 /// # Errors
 ///
@@ -138,10 +142,16 @@ fn find_cycle(
 pub async fn execute(
     layers: &[Vec<&NodeSpec>],
     executor: &dyn NodeExecutor,
+    ctx: &RunContext,
 ) -> Result<Vec<NodeOutput>, EngineError> {
     let mut outputs: Vec<NodeOutput> = Vec::new();
     for layer in layers {
-        let results = join_all(layer.iter().map(|spec| run_node(spec, &outputs, executor))).await;
+        let results = join_all(
+            layer
+                .iter()
+                .map(|spec| run_node(spec, &outputs, executor, ctx)),
+        )
+        .await;
         let completed = results.into_iter().collect::<Result<Vec<_>, _>>()?;
         outputs.extend(completed);
     }
@@ -153,6 +163,7 @@ async fn run_node(
     spec: &NodeSpec,
     completed: &[NodeOutput],
     executor: &dyn NodeExecutor,
+    ctx: &RunContext,
 ) -> Result<NodeOutput, EngineError> {
     let failed = |source| EngineError::NodeFailed {
         node: spec.id.clone(),
@@ -170,7 +181,7 @@ async fn run_node(
     }
 
     let timeout_ms = spec.budget.timeout_ms;
-    let run = executor.execute(spec, &inputs);
+    let run = executor.execute(spec, &inputs, ctx);
     match tokio::time::timeout(Duration::from_millis(timeout_ms), run).await {
         Ok(Ok(output)) => Ok(NodeOutput {
             node_id: spec.id.clone(),
@@ -236,6 +247,7 @@ mod tests {
             &self,
             spec: &NodeSpec,
             inputs: &HashMap<String, String>,
+            _ctx: &RunContext,
         ) -> Result<String, NodeError> {
             match (spec.id.as_str(), &self.barrier) {
                 ("fail", _) => return Err(NodeError::ProviderError("boom".into())),
@@ -307,7 +319,12 @@ mod tests {
             ..MockExecutor::default()
         };
         // Without concurrency, `left` would wait at the barrier until it times out.
-        let outputs = execute(&topological_sort(&nodes)?, &executor).await?;
+        let outputs = execute(
+            &topological_sort(&nodes)?,
+            &executor,
+            &RunContext::default(),
+        )
+        .await?;
 
         let outputs: Vec<(&str, &str)> = outputs
             .iter()
@@ -332,7 +349,12 @@ mod tests {
     #[tokio::test]
     async fn execute_passes_outputs_across_layers() -> Result<(), EngineError> {
         let nodes = [node("a", &[]), node("b", &["a"]), node("c", &["a", "b"])];
-        let outputs = execute(&topological_sort(&nodes)?, &MockExecutor::default()).await?;
+        let outputs = execute(
+            &topological_sort(&nodes)?,
+            &MockExecutor::default(),
+            &RunContext::default(),
+        )
+        .await?;
         assert_eq!(
             outputs.last().map(|o| o.output.as_str()),
             Some("c(a(),b(a()))")
@@ -344,7 +366,12 @@ mod tests {
     async fn execute_stops_after_failed_layer() -> Result<(), EngineError> {
         let nodes = [node("fail", &[]), node("ok", &[]), node("next", &["ok"])];
         let executor = MockExecutor::default();
-        let result = execute(&topological_sort(&nodes)?, &executor).await;
+        let result = execute(
+            &topological_sort(&nodes)?,
+            &executor,
+            &RunContext::default(),
+        )
+        .await;
         assert!(
             matches!(
                 &result,
@@ -361,7 +388,12 @@ mod tests {
     async fn execute_enforces_time_limit() -> Result<(), EngineError> {
         let mut nodes = [node("hang", &[])];
         nodes[0].budget.timeout_ms = 5;
-        let result = execute(&topological_sort(&nodes)?, &MockExecutor::default()).await;
+        let result = execute(
+            &topological_sort(&nodes)?,
+            &MockExecutor::default(),
+            &RunContext::default(),
+        )
+        .await;
         assert!(
             matches!(&result, Err(EngineError::Timeout { node, timeout_ms: 5 }) if node == "hang"),
             "{result:?}"
@@ -372,7 +404,12 @@ mod tests {
     #[tokio::test]
     async fn execute_rejects_missing_input() -> Result<(), EngineError> {
         let nodes = [node("a", &["ghost"])];
-        let result = execute(&topological_sort(&nodes)?, &MockExecutor::default()).await;
+        let result = execute(
+            &topological_sort(&nodes)?,
+            &MockExecutor::default(),
+            &RunContext::default(),
+        )
+        .await;
         assert!(
             matches!(
                 &result,

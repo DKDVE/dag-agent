@@ -9,6 +9,7 @@ use dag_agent::config::{AgentSpec, NodeBudget, NodeSpec};
 use dag_agent::engine::{NodeError, NodeExecutor};
 use dag_agent::nodes::MockNodeExecutor;
 use dag_agent::replay::{CachedExecutor, ResponseCache};
+use dag_agent::state::RunContext;
 
 /// Counts the calls made to a [`MockNodeExecutor`].
 struct CountingExecutor {
@@ -22,9 +23,10 @@ impl NodeExecutor for CountingExecutor {
         &self,
         spec: &NodeSpec,
         inputs: &HashMap<String, String>,
+        ctx: &RunContext,
     ) -> Result<String, NodeError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        self.inner.execute(spec, inputs).await
+        self.inner.execute(spec, inputs, ctx).await
     }
 }
 
@@ -63,9 +65,19 @@ async fn repeated_call_is_served_from_cache() {
     let (executor, calls) = cached_mock(&path);
     let (spec, notes) = (writer(), inputs("notes"));
 
-    assert_eq!(executor.execute(&spec, &notes).await, Ok("draft".into()));
+    assert_eq!(
+        executor
+            .execute(&spec, &notes, &RunContext::default())
+            .await,
+        Ok("draft".into())
+    );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert_eq!(executor.execute(&spec, &notes).await, Ok("draft".into()));
+    assert_eq!(
+        executor
+            .execute(&spec, &notes, &RunContext::default())
+            .await,
+        Ok("draft".into())
+    );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 
     let contents = std::fs::read_to_string(&path).unwrap();
@@ -79,6 +91,7 @@ async fn repeated_call_is_served_from_cache() {
             &spec.agent.model,
             &spec.agent.preamble,
             spec.budget.max_tokens,
+            None,
         )
     );
     assert_eq!(entry["node_id"], "writer");
@@ -88,7 +101,10 @@ async fn repeated_call_is_served_from_cache() {
 
     // A new executor on the same file, as in a later run, also hits the cache.
     let (rerun, rerun_calls) = cached_mock(&path);
-    assert_eq!(rerun.execute(&spec, &notes).await, Ok("draft".into()));
+    assert_eq!(
+        rerun.execute(&spec, &notes, &RunContext::default()).await,
+        Ok("draft".into())
+    );
     assert_eq!(rerun_calls.load(Ordering::SeqCst), 0);
 }
 
@@ -98,9 +114,30 @@ async fn changed_input_misses_cache() {
     let (executor, calls) = cached_mock(&dir.path().join("run.jsonl"));
     let spec = writer();
 
-    executor.execute(&spec, &inputs("notes")).await.unwrap();
-    executor.execute(&spec, &inputs("new notes")).await.unwrap();
+    executor
+        .execute(&spec, &inputs("notes"), &RunContext::default())
+        .await
+        .unwrap();
+    executor
+        .execute(&spec, &inputs("new notes"), &RunContext::default())
+        .await
+        .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn changed_document_misses_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let (executor, calls) = cached_mock(&dir.path().join("run.jsonl"));
+    let (spec, notes) = (writer(), inputs("notes"));
+
+    for (document, expected_calls) in [("paper", 1), ("other paper", 2), ("paper", 2)] {
+        let ctx = RunContext {
+            document: Some(document.into()),
+        };
+        executor.execute(&spec, &notes, &ctx).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), expected_calls, "{document}");
+    }
 }
 
 #[tokio::test]
@@ -112,7 +149,9 @@ async fn errors_are_not_cached() {
     spec.id = "unknown".into();
 
     for _ in 0..2 {
-        let result = executor.execute(&spec, &inputs("notes")).await;
+        let result = executor
+            .execute(&spec, &inputs("notes"), &RunContext::default())
+            .await;
         assert!(matches!(result, Err(NodeError::ValidationError(_))));
     }
     assert_eq!(calls.load(Ordering::SeqCst), 2);

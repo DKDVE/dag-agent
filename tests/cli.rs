@@ -1,8 +1,11 @@
-//! Tests of the `--validate` and `--diff` flags, run against the built binary.
+//! Tests of the `--validate`, `--diff` and `--input` flags, run against the built binary.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+
+use dag_agent::config::NodeBudget;
+use dag_agent::replay::ResponseCache;
 
 /// Runs the binary without an API key, so a live LLM call could not succeed.
 fn run<S: AsRef<OsStr>>(args: &[S]) -> Output {
@@ -167,8 +170,52 @@ fn conflicting_flags_are_rejected() {
         &["--validate", "--replay"][..],
         &["--diff", "a", "b"],
         &["--diff", "a", "b", "--validate"],
+        &["--validate", "--input", "paper.txt"],
     ] {
         let output = run(&[args, &config].concat());
         assert_eq!(output.status.code(), Some(2), "{args:?}");
     }
+}
+
+#[test]
+fn input_document_selects_the_cached_response() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let toml = "[[nodes]]\nid = \"reader\"\nmodel = \"openai:auto\"\npreamble = \"p\"\n";
+    std::fs::write(path("pipeline.toml"), toml).unwrap();
+    std::fs::write(path("paper.txt"), "paper").unwrap();
+    std::fs::write(path("other.txt"), "other").unwrap();
+    let key = ResponseCache::key(
+        "reader",
+        "Complete the task described in your instructions.",
+        "openai:auto",
+        "p",
+        NodeBudget::default().max_tokens,
+        Some("paper"),
+    );
+    let cache = write_cache(dir.path(), "run.jsonl", &[(&key, "reader", "summary")]);
+    let replay = |input: &str| {
+        run(&[
+            OsStr::new("--replay"),
+            OsStr::new("--config"),
+            path("pipeline.toml").as_os_str(),
+            OsStr::new("--cache"),
+            cache.as_os_str(),
+            OsStr::new("--input"),
+            path(input).as_os_str(),
+        ])
+    };
+
+    let output = replay("paper.txt");
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "summary\n");
+
+    // Not in the cache, and there is no API key for a live call.
+    assert_eq!(replay("other.txt").status.code(), Some(1));
+
+    let output = replay("missing.txt");
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = stderr(&output);
+    assert!(stderr.contains("could not read input document"), "{stderr}");
+    assert!(stderr.contains("missing.txt"), "{stderr}");
 }

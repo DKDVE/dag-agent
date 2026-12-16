@@ -1,12 +1,15 @@
 //! Tests for the planner and the `plan` subcommand. None of them call an LLM.
 
+use std::collections::HashMap;
 use std::process::{Command, Output};
 
-use dag_agent::config::{ConfigError, Dag};
-use dag_agent::engine::NodeError;
+use async_trait::async_trait;
+use dag_agent::config::{ConfigError, Dag, NodeSpec};
+use dag_agent::engine::{NodeError, NodeExecutor};
 use dag_agent::nodes::MockNodeExecutor;
 use dag_agent::planner::Planner;
 use dag_agent::replay::{CachedExecutor, ResponseCache};
+use dag_agent::state::RunContext;
 
 const GOAL: &str = "Summarize a research paper and write a blog post";
 
@@ -118,6 +121,47 @@ async fn cached_response_is_reused_for_the_same_goal_only() {
     let offline = planner(MockNodeExecutor::default());
     assert_eq!(offline.generate_dag(GOAL).await, Ok(three_nodes()));
     assert!(offline.generate_dag("Another goal").await.is_err());
+}
+
+/// Stands in for an LLM that invents a placeholder for a missing document unless
+/// its system prompt says that the document will be provided.
+struct PlaceholderProneLlm;
+
+#[async_trait]
+impl NodeExecutor for PlaceholderProneLlm {
+    async fn execute(
+        &self,
+        spec: &NodeSpec,
+        _inputs: &HashMap<String, String>,
+        _ctx: &RunContext,
+    ) -> Result<String, NodeError> {
+        let prompt = &spec.agent.preamble;
+        let instructed = prompt.contains("do NOT insert placeholders or invent content")
+            && prompt.contains("as if the document will be provided at runtime via --input")
+            // An earlier version of the prompt said this, which contradicts it.
+            && !prompt.contains("never refer to material that will be provided");
+        let preamble = if instructed {
+            "Summarize the attached research paper."
+        } else {
+            "Summarize this paper: [INSERT PAPER TEXT HERE]"
+        };
+        Ok(format!(
+            "[[nodes]]\nid = \"reader\"\nmodel = \"openai:auto\"\n\
+             preamble = \"{preamble}\"\ninputs = []\n"
+        ))
+    }
+}
+
+/// This checks what the planner asks for. Whether a real LLM complies can only
+/// be seen in a live run.
+#[tokio::test]
+async fn document_goal_yields_no_placeholders() {
+    let planner = Planner::new(Box::new(PlaceholderProneLlm));
+    let toml = planner.generate_dag(GOAL).await.unwrap();
+    let dag = Planner::validate(&toml).unwrap();
+    let preamble = &dag.nodes[0].agent.preamble;
+    assert!(preamble.contains("attached research paper"), "{preamble}");
+    assert!(!preamble.contains("INSERT"), "{preamble}");
 }
 
 /// Runs the binary in an empty directory without an API key.

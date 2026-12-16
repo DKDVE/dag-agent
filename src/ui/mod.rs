@@ -25,6 +25,7 @@ use crate::config::{ConfigError, Dag};
 use crate::engine::{self, NodeExecutor};
 use crate::nodes::RigNodeExecutor;
 use crate::replay::ResponseCache;
+use crate::state::RunContext;
 use runner::Progress;
 
 pub use error::UiError;
@@ -44,6 +45,8 @@ pub struct UiOptions {
     pub config: PathBuf,
     /// Path of the cache file that live runs add to and replays read.
     pub cache: PathBuf,
+    /// State passed to every node, such as the source document.
+    pub context: RunContext,
 }
 
 /// Runs the terminal UI until the user quits.
@@ -62,6 +65,7 @@ pub fn run(options: UiOptions) -> Result<(), UiError> {
         options.config,
         ResponseCache::new(options.cache),
         Arc::new(RigNodeExecutor::new()),
+        options.context,
     );
     // Enters raw mode and the alternate screen, and restores both on a panic.
     let result = ratatui::try_init()
@@ -159,6 +163,8 @@ pub struct App {
     config: PathBuf,
     /// Makes the live calls.
     live: Arc<dyn NodeExecutor>,
+    /// Passed to every node of every run.
+    context: Arc<RunContext>,
     /// The current or latest run, parallel to `dag.nodes`.
     nodes: Vec<NodeRun>,
     /// Whether that run is a replay.
@@ -178,12 +184,14 @@ pub struct App {
 impl App {
     /// Creates the UI state for `dag`, which was loaded from `config`.
     ///
-    /// Live runs call `live` and record its responses in `cache`.
+    /// Live runs call `live` and record its responses in `cache`. All runs pass
+    /// `context` to their nodes.
     pub fn new(
         dag: Dag,
         config: PathBuf,
         cache: ResponseCache,
         live: Arc<dyn NodeExecutor>,
+        context: RunContext,
     ) -> Self {
         let nodes = pending_nodes(&dag);
         Self {
@@ -194,6 +202,7 @@ impl App {
             cache,
             config,
             live,
+            context: Arc::new(context),
             nodes,
             replay: false,
             progress: None,
@@ -282,7 +291,11 @@ impl App {
         self.enter(Mode::Running);
         self.nodes = pending_nodes(&self.dag);
         self.replay = replay;
-        self.progress = Some(runner::spawn(self.dag.nodes.clone(), executor));
+        self.progress = Some(runner::spawn(
+            self.dag.nodes.clone(),
+            executor,
+            Arc::clone(&self.context),
+        ));
     }
 
     fn show_plan(&mut self) {
@@ -444,7 +457,13 @@ mod tests {
             ("critic", "critique"),
         ]);
         let dag = Dag::from_toml(PIPELINE)?;
-        let app = App::new(dag, PIPELINE.into(), cache, Arc::new(mock));
+        let app = App::new(
+            dag,
+            PIPELINE.into(),
+            cache,
+            Arc::new(mock),
+            RunContext::default(),
+        );
         Ok((dir, app))
     }
 

@@ -13,12 +13,16 @@ use rig::AgentBuilder;
 
 use crate::config::NodeSpec;
 use crate::engine::{NodeError, NodeExecutor};
+use crate::state::RunContext;
 
 const API_KEY_VAR: &str = "FREELLMAPI_API_KEY";
 const BASE_URL: &str = "http://localhost:3001/v1";
 
 /// User message for nodes without inputs, since providers require one.
 const NO_INPUTS_PROMPT: &str = "Complete the task described in your instructions.";
+
+/// Longest part of a source document that is sent to a model, in characters.
+const MAX_DOCUMENT_CHARS: usize = 8000;
 
 /// Runs nodes against the local OpenAI-compatible endpoint.
 ///
@@ -40,6 +44,9 @@ impl RigNodeExecutor {
 impl NodeExecutor for RigNodeExecutor {
     /// Sends the node's preamble and inputs to its model and returns the reply.
     ///
+    /// A node without inputs is sent the run's source document instead, if there
+    /// is one, cut off after 8000 characters.
+    ///
     /// # Errors
     ///
     /// - [`NodeError::ProviderError`] if the provider is unsupported, the API
@@ -53,6 +60,7 @@ impl NodeExecutor for RigNodeExecutor {
         &self,
         spec: &NodeSpec,
         inputs: &HashMap<String, String>,
+        ctx: &RunContext,
     ) -> Result<String, NodeError> {
         let model = parse_model(&spec.agent.model)?;
         if let Some(tool) = spec.agent.tools.first() {
@@ -61,7 +69,7 @@ impl NodeExecutor for RigNodeExecutor {
                 tool.name
             )));
         }
-        let prompt = format_inputs(spec, inputs)?;
+        let prompt = user_message(spec, inputs, ctx)?;
         let client = build_client()?;
 
         let budget = &spec.budget;
@@ -127,6 +135,38 @@ fn build_client() -> Result<OpenAI, NodeError> {
     Err(NodeError::ProviderError(format!(
         "environment variable {API_KEY_VAR} {problem}"
     )))
+}
+
+/// Returns the user message for a node: the source document and the task if the
+/// node is [shown the document](document_section), and its inputs otherwise.
+pub(crate) fn user_message(
+    spec: &NodeSpec,
+    inputs: &HashMap<String, String>,
+    ctx: &RunContext,
+) -> Result<String, NodeError> {
+    match document_section(spec, ctx) {
+        Some(section) => Ok(format!("{section}\n\nTask: {}", spec.agent.preamble)),
+        None => format_inputs(spec, inputs),
+    }
+}
+
+/// Returns the run's source document under a heading, or `None` if there is no
+/// document or the node has inputs.
+///
+/// A document longer than [`MAX_DOCUMENT_CHARS`] is cut off, with a note.
+pub(super) fn document_section(spec: &NodeSpec, ctx: &RunContext) -> Option<String> {
+    if !spec.inputs.is_empty() {
+        return None;
+    }
+    let document = ctx.document.as_deref()?;
+    // The limit counts characters, so a cut never splits a multi-byte one.
+    Some(match document.char_indices().nth(MAX_DOCUMENT_CHARS) {
+        Some((end, _)) => format!(
+            "Source document:\n{}\n[Document truncated at {MAX_DOCUMENT_CHARS} chars]",
+            &document[..end]
+        ),
+        None => format!("Source document:\n{document}"),
+    })
 }
 
 /// Formats the node's inputs as one user message, with a heading for each.
@@ -203,6 +243,42 @@ mod tests {
         assert_eq!(
             format_inputs(&node(&[]), &HashMap::new()),
             Ok(NO_INPUTS_PROMPT.into())
+        );
+    }
+
+    fn with_document(document: &str) -> RunContext {
+        RunContext {
+            document: Some(document.into()),
+        }
+    }
+
+    #[test]
+    fn only_root_nodes_are_shown_the_document() {
+        let ctx = with_document("text");
+        assert_eq!(
+            user_message(&node(&[]), &HashMap::new(), &ctx),
+            Ok("Source document:\ntext\n\nTask: p".into())
+        );
+        let inputs = HashMap::from([("a".to_owned(), "first".to_owned())]);
+        assert_eq!(
+            user_message(&node(&["a"]), &inputs, &ctx),
+            Ok("## a\n\nfirst".into())
+        );
+    }
+
+    #[test]
+    fn long_document_is_truncated_by_characters() {
+        // Two bytes per character, so counting bytes would cut it in half.
+        let limit = "ü".repeat(MAX_DOCUMENT_CHARS);
+        assert_eq!(
+            document_section(&node(&[]), &with_document(&limit)),
+            Some(format!("Source document:\n{limit}"))
+        );
+        assert_eq!(
+            document_section(&node(&[]), &with_document(&format!("{limit}x"))),
+            Some(format!(
+                "Source document:\n{limit}\n[Document truncated at 8000 chars]"
+            ))
         );
     }
 

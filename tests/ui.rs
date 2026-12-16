@@ -10,6 +10,7 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use dag_agent::config::{Dag, NodeSpec};
 use dag_agent::engine::{NodeError, NodeExecutor};
 use dag_agent::replay::ResponseCache;
+use dag_agent::state::RunContext;
 use dag_agent::ui::{step, App, Mode};
 use ratatui::backend::TestBackend;
 use ratatui::style::Color;
@@ -28,6 +29,7 @@ impl NodeExecutor for GatedExecutor {
         &self,
         spec: &NodeSpec,
         _inputs: &HashMap<String, String>,
+        _ctx: &RunContext,
     ) -> Result<String, NodeError> {
         self.gate.acquire().await.unwrap().forget();
         let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -57,6 +59,7 @@ impl Ui {
                 config,
                 ResponseCache::new(dir.path().join("run.jsonl")),
                 Arc::new(executor),
+                RunContext::default(),
             ),
             terminal: Terminal::new(TestBackend::new(120, 30)).unwrap(),
             gate,

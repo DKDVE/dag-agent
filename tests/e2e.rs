@@ -9,6 +9,7 @@ use dag_agent::config::{AgentSpec, NodeBudget, NodeSpec};
 use dag_agent::engine::{execute, topological_sort, NodeError, NodeExecutor, NodeOutput};
 use dag_agent::nodes::MockNodeExecutor;
 use dag_agent::replay::{CachedExecutor, ResponseCache};
+use dag_agent::state::RunContext;
 use tokio::sync::Mutex;
 
 /// Node ID and inputs of each call that reached the mock.
@@ -26,10 +27,11 @@ impl NodeExecutor for RecordingExecutor {
         &self,
         spec: &NodeSpec,
         inputs: &HashMap<String, String>,
+        ctx: &RunContext,
     ) -> Result<String, NodeError> {
         let call = (spec.id.clone(), inputs.clone());
         self.calls.lock().await.push(call);
-        self.inner.execute(spec, inputs).await
+        self.inner.execute(spec, inputs, ctx).await
     }
 }
 
@@ -61,7 +63,9 @@ async fn run(nodes: &[NodeSpec], cache: &Path) -> (Vec<NodeOutput>, Calls) {
     let cache = ResponseCache::new(cache.to_path_buf());
     let executor = CachedExecutor::new(Box::new(mock), cache);
     let layers = topological_sort(nodes).unwrap();
-    let outputs = execute(&layers, &executor).await.unwrap();
+    let outputs = execute(&layers, &executor, &RunContext::default())
+        .await
+        .unwrap();
     (outputs, calls)
 }
 
