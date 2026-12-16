@@ -1,0 +1,16 @@
+name: dag-agent
+
+on: pull_request
+
+permissions:
+  contents: read
+
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # Replays from the committed cache, so no API key is needed.
+      - run: cargo run --release -- --config pipeline.toml --replay --cache ci/baseline.jsonl > actual.txt
+      - run: diff ci/expected.txt actual.txt

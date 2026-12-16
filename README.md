@@ -195,7 +195,16 @@ jobs:
 
 **Commit your baseline. Every PR that changes a prompt or model shows a diff. Fail the build on regression.**
 
-No API key is needed. If a prompt or model changes without a new baseline, the replay misses the cache and the build fails. `.gitignore` excludes `*.jsonl`, so add the baseline with `git add -f ci/baseline.jsonl`.
+The included baseline holds placeholder responses. To record a real one, or a new one after changing the pipeline:
+
+```bash
+rm -f ci/baseline.jsonl
+cargo run --release -- --config pipeline.toml --cache ci/baseline.jsonl > ci/expected.txt
+git add -f ci/baseline.jsonl   # *.jsonl is ignored by default; ci/ is an exception, so -f is a safeguard
+git add ci/expected.txt
+```
+
+Recording needs an API key; the CI replay does not. If a prompt or model changes without a new baseline, the replay misses the cache and the build fails.
 
 ## Project Structure
 
