@@ -12,20 +12,6 @@
 
 </div>
 
-## Why?
-
-Python agent frameworks are great for prototyping. But when you need deterministic replay, pipelines that run in CI, zero GC pauses and deployment as a single binary, you need Rust.
-
-| Metric | Rust | Python | Advantage |
-|---|---|---|---|
-| Peak memory (single agent) | ~1,046 MB | ~5,100 MB | 5× less |
-| CPU per request | 3–10 ms | 38–179 ms | ~13–18× less |
-| Cold start | 4–180 ms | 60–140 ms (up to 6 s) | Up to 15× faster, but ranges overlap |
-| Binary size | ~17 MB (dag-agent) | 200+ MB (Docker) | ~12× smaller |
-| Throughput | ~4.97 rps | ~2.7 rps | ~84% more |
-
-<sub>Benchmarks: multi-step Q&A agent with tool use, 8-core x86, Ollama local model. Apart from binary size, these figures compare Rust and Python agent frameworks in general. They were not measured on dag-agent, which does not run tools yet.</sub>
-
 ## Features
 
 | Feature | Flag / Command | Description |
