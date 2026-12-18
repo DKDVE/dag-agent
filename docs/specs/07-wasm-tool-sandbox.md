@@ -70,7 +70,7 @@ Specific: wasmtime is written in Rust and embeds in-process as a library, with f
 - The 2 s wall-clock limit depends on machine speed: a tool near the limit may finish on one machine and be stopped on another. Live outputs may therefore differ between machines; replays do not, since they run no tools.
 - Hashing at load time (Decision 07.7) means `--validate` and `--replay` also need every `.wasm` file present and readable, even though a replay runs no tool.
 - Tool calls happen inside rig's agent loop (`src/nodes/llm.rs:82-92`); the sandbox has to plug in as rig tools, and the turn limit is already derived from `max_tool_calls` (`src/nodes/llm.rs:77-79`). Two limits on the same thing must agree (AC10).
-- The TUI computes cache keys separately (`src/ui/runner.rs:139-146`); AC9 must hold there too.
+- The TUI computes cache keys separately today (`src/ui/runner.rs:139-146`); item 01 replaces both call sites with `ResponseCache::key_for` (its Decision 01.10), so the AC9 fields are added there once and hold for the TUI too.
 - `ToolSpec` uses `deny_unknown_fields` (`src/config/mod.rs:50`); adding a module path, limits and granted folders is a config format change that older binaries reject.
 - Compiling a component on every call is slow; caching compiled components adds state that must not affect outputs. AC7's cold case bounds the first call.
 - The fuel default is not set yet: Decision 07.4 leaves it to the plan, which must calibrate it on the reference machine and state the number before AC4 can be checked against it.
@@ -90,6 +90,7 @@ Recorded from the person's answers on 2026-12-18.
 - **07.8 Overhead:** per tool call, excluding the tool's own work: under 5 ms once warm, under 50 ms for the first call (cold instantiation).
 - **07.9 Documentation (answered 2026-12-18):** document `wasm-tools` in the README under "Optional features", marked experimental.
 - **07.10 Granted folders in the key (answered 2026-12-18):** add the SHA-256 of each granted folder's contents (sorted relative paths plus file bytes) to the key. A granted folder is capped at 50 MiB in total; a bigger folder is a load-time error. Modification times are not used: they differ between machines and would break CI replays.
+- **07.11 Dependency on item 06 (accepted 2026-12-18):** this item depends on 06, which creates the README "Optional features" section that AC13 adds `wasm-tools` to.
 
 ## Open questions
 

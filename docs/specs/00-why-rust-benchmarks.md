@@ -75,6 +75,7 @@ Recorded from the person's answers on 2026-12-18.
 - **00.4 CI:** CI reports the numbers as a job summary and never fails on them; shared runners are too noisy for a gate.
 - **00.5 Installed size and timing:** installed size is the stripped release binary. Numbers go into the README only after item 05 is done; before then they are recorded in this spec as a pre-05 baseline.
 - **00.6 Python installed size (accepted reading, 2026-12-18):** the baseline's files plus a `--without-pip` venv of its dependencies, measured with `du -sb` (originally written with `--dereference`; changed so the interpreter, which the venv links to, is not counted twice); the Python interpreter installation is reported on its own row (AC3).
+- **00.7 Corrected size measurement (accepted 2026-12-18):** the venv is measured with `du -sb` without following symlinks, and CI installs Python with `actions/setup-python` so the interpreter row measures only Python (AC3).
 
 ## Open questions
 
