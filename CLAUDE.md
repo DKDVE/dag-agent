@@ -46,6 +46,17 @@
 - Do NOT add Rc<RefCell<...>> or unsafe to satisfy the borrow checker
 - Keep tokio::spawn closures Send-safe (owned data, no references)
 
+## Development Workflow
+- Every feature has a spec in docs/specs/ and moves through the status gates in docs/specs/README.md
+- What/why first, then how, then code. Never write code for a spec whose Status is not `Plan approved`
+- Only a person sets `Approved`, `Plan approved` and `Done`. Never set them yourself
+- Commands: /write-specs (specs only), /next-feature (one stage of one item), /verify (full gate)
+- Subagents: spec-reviewer (before a spec goes to a person), rust-reviewer (before Ready to merge)
+- Work on feat/NN-slug branches. Commit locally; never push, merge or open a pull request
+- Never edit ci/baseline.jsonl or ci/expected.txt (a hook blocks it); a person re-records them
+- Every feature is judged on three goals: faster, reliable, lightweight. A cost to one needs a containment plan (e.g. a Cargo feature off by default)
+- Claims that Rust helps must be specific and measurable; LLM latency is network-bound and Rust does not change it
+
 ## Testing
 - Unit tests at bottom of each module (#[cfg(test)] mod tests)
 - Integration tests in tests/ (one file per feature)

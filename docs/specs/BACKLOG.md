@@ -1,0 +1,81 @@
+# Backlog
+
+These are the inputs for the specs: the goal of each item and what the code shows today.
+They are starting points, not decisions. Check every claim against the code before you rely on it, since the code may have changed since this was written.
+
+The project goals: **faster, reliable, lightweight**, and every choice must hold up to the question "why Rust and not Python?"
+
+---
+
+## 00 — Evidence for "why Rust"
+
+**Goal:** back the choice of Rust with reproducible numbers instead of slogans.
+
+What the code shows today:
+- `criterion` is in `[dev-dependencies]` in `Cargo.toml`, but there is no `benches/` directory.
+- An informal measurement on 2 cores (not reproducible yet): a full 3-node `--replay` run took about 5 ms with 13 MB peak memory. In Python, importing `openai` alone took about 1.0 s and 52 MB, and importing `langgraph` about 0.8 s and 71 MB. These figures compare a full run with bare imports, so they are not an equal-work comparison.
+
+To settle in the spec: an equal-work Python baseline (same TOML, same JSONL cache, same output), what to measure (cold start, replay time, peak memory, size of the installed artefact), and how results go into the README. Be honest about where Rust does not help: LLM latency is network-bound.
+
+## 01 — Per-node input hashing
+
+**Goal:** a diff that says what changed in a node and why.
+
+What the code shows today:
+- `ResponseCache::key` (`src/replay/mod.rs:59`) hashes node ID, input, model, preamble and `max_tokens` into one key, and adds the document hash.
+- `--diff` matches entries only by that key (`src/main.rs:263`). When a prompt changes, the node appears as `removed` plus `added` instead of a diff. The README says so as well.
+- Cache lines have no format version, and `ci/baseline.jsonl` is committed. Any change to the format must keep old baselines readable or migrate them.
+
+## 02 — Configurable provider, retries and backoff
+
+**Goal:** a run survives a 429 or 5xx error, and the endpoint can be changed without rebuilding.
+
+What the code shows today:
+- `BASE_URL` is a constant (`src/nodes/llm.rs:19`), and the API key variable `FREELLMAPI_API_KEY` is defined twice (`src/nodes/llm.rs:18`, `src/main.rs:24`).
+- No retries anywhere in `src/`: one provider error fails the whole run.
+- The same `budget.timeout_ms` is applied twice: by the engine (`src/engine/mod.rs:185`) and by the LLM executor (`src/nodes/llm.rs:89`). Retries inside the executor would be cut off by the engine's timer, so the spec must define a single time budget.
+
+## 03 — Multi-provider failover
+
+**Goal:** a node is served by the next provider when one is down.
+
+What the code shows today:
+- Depends on 02.
+- The model string is part of the cache key. A response from a fallback provider must be stored under the model that was *requested*, plus a "served by" field. Otherwise a replay misses or stops being deterministic.
+
+## 04 — Iterative plan refinement
+
+**Goal:** `plan` repairs its own invalid output, and a person can refine an existing plan.
+
+What the code shows today:
+- `plan` validates once and gives up (`src/main.rs:185`).
+- `Planner::validate` limits plans to 7 nodes (`src/planner.rs:14`).
+- Every attempt must go through `ResponseCache` (Critical Rules), so a refinement can be replayed.
+
+## 05 — Toolchain and build hygiene
+
+**Goal:** anyone can build it the first time, and the binary is as small as possible.
+
+What the code shows today:
+- `rig 0.47.2` requires rustc 1.97.1 exactly. On 1.97.0 the build refuses to start without `--ignore-rust-version`. There is no `rust-toolchain.toml` and no `rust-version` in `Cargo.toml`.
+- Dependencies use major versions (`tokio = "1"`), against the CLAUDE.md rule to pin to minor versions.
+- No `[profile.release]`: the binary is 17 MB, or 14 MB after `strip`.
+- CI (`.github/workflows/dag-agent.yml`) only runs the replay diff, not tests, clippy or fmt.
+
+## 06 — `cargo publish` readiness
+
+**Goal:** `cargo install dag-agent` works, and the library API is deliberate.
+
+What the code shows today:
+- Depends on 02 and 05: a hard-coded endpoint and loose dependency versions should not be published.
+- `--seed` exists but nothing uses it (`src/main.rs:70`): remove it or give it a meaning before the CLI is published.
+- The crate name `dag-agent` looked unclaimed on crates.io on 2026-12-18. Check again.
+
+## 07 — WASM sandbox for tools
+
+**Goal:** agents can call tools safely.
+
+What the code shows today:
+- Any node that declares a tool is rejected (`src/nodes/llm.rs:68`), and `max_tool_calls` (`src/config/mod.rs:65`) only sets rig's turn limit.
+- wasmtime is large. It must go behind a Cargo feature that is off by default, or it breaks the "lightweight" goal.
+- Tool results must be recorded and replayed, or determinism breaks.
