@@ -1,7 +1,7 @@
 # 07 — WASM sandbox for tools
 
 **Status:** In review
-**Backlog item:** 07 · **Depends on:** 01 (`ResponseCache::key_for`, and the cache format-version policy), 06 (README "Optional features" section)
+**Backlog item:** 07 · **Depends on:** 01 (`ResponseCache::key_for`, the cache format-version policy, and `--diff`'s no-reason report, AC6a), 06 (README "Optional features" section)
 
 ## What
 
@@ -48,6 +48,7 @@ Specific: wasmtime is written in Rust and embeds in-process as a library, with f
 - [ ] AC7 — Overhead per call of the add-two-integers component (instantiate + call + return, excluding its own work): median under 5 ms once warm, and under 50 ms for the first call in a process (cold instantiation). (checked by: `cargo bench --features wasm-tools --bench wasm_tool_call`, two criterion benchmarks, `warm` and `cold`, medians compared with 5 ms and 50 ms; the `cold` case starts a fresh engine per iteration)
 - [ ] AC8 — Replay: replaying a run that used tools, with the mock model stopped and the `.wasm` file left in place (its hash is part of the key, Decision 07.7), prints the same output byte for byte, makes 0 model requests and 0 tool calls (counted by an instrumented host). (checked by: `tests/wasm_tools.rs::tool_run_replays_offline`)
 - [ ] AC9 — Key: the SHA-256 of a tool's `.wasm` file, computed when the pipeline loads, is part of its node's cache key, together with the tool's declaration (name, description, limits and granted folders) and, for each granted folder, the SHA-256 of its contents: its files' relative paths in sorted order plus each file's bytes. Changing one byte of the `.wasm` file, any of those declaration fields, one byte of a file in a granted folder, or adding, removing or renaming a file there changes the key; changing only a file's modification time does not; nodes without tools keep their current keys, and `ci/baseline.jsonl` still replays to `ci/expected.txt`. A missing `.wasm` file fails at load time, naming the file. (checked by: `tests/wasm_tools.rs::tool_change_changes_key`, `tests/wasm_tools.rs::folder_content_changes_key`, `tests/wasm_tools.rs::mtime_does_not_change_key`, `tests/wasm_tools.rs::missing_module_fails_at_load`; `src/replay/mod.rs::tests::key_is_sha256_of_all_fields` unchanged; the CI replay, `cargo run --release -- --config pipeline.toml --replay --cache ci/baseline.jsonl > actual.txt && diff ci/expected.txt actual.txt`, exit code 0 (`.github/workflows/dag-agent.yml:15-16`))
+- [ ] AC9a — `--diff` of two runs of a tool-using node that differ only in the tool's `.wasm` file, or only in one file inside a granted folder, prints the node once as changed, with no reason, followed by a unified diff of the two responses, prints no note on stderr, and exits 1 (Decision 07.13). (checked by: `tests/wasm_tools.rs::diff_reports_tool_change_without_reason` and `tests/wasm_tools.rs::diff_reports_folder_change_without_reason`, with `--features wasm-tools`)
 - [ ] AC10 — More tool calls than `budget.max_tool_calls` fail the node with `NodeError::BudgetExhausted`. (checked by: `tests/wasm_tools.rs::tool_call_limit_is_enforced`)
 - [ ] AC11 — A pipeline that declares a tool, run on a build without `wasm-tools`, fails with an error naming the tool and the `wasm-tools` feature. (checked by: `cargo test --test wasm_tools -- tools_need_the_feature`, without `--features`; the test is compiled only when `wasm-tools` is off)
 - [ ] AC12 — A granted folder whose files total more than 52,428,800 bytes (50 MiB) fails at load time (`--validate` exits non-zero) with an error naming the folder and the limit; one of exactly 50 MiB loads. (checked by: `tests/wasm_tools.rs::oversized_folder_is_rejected`, `tests/wasm_tools.rs::folder_at_limit_loads`)
@@ -59,7 +60,7 @@ Specific: wasmtime is written in Rust and embeds in-process as a library, with f
 - Same inputs + same cache → same outputs: the key covers the module hash, the declaration and the contents of granted folders (AC9), so a changed tool or input file does not replay a stale answer. Modification times are excluded, so the same files give the same key on every machine, including CI. Without clock, randomness or network, a tool is a deterministic function of its input, its module and the files it is granted.
 - Cache format: the recorded tool calls are an optional field on read, and lines stay at cache format version 1 (Decision 01.11), so `ci/baseline.jsonl` keeps replaying and binaries built before this item still read its caches; keys of tool-less nodes stay byte-identical.
 - Adding tool data to the key (AC9) is not a change in the meaning of an existing field under Decision 01.11: no earlier binary can have cached a response for a node with tools, since it rejects such a node before any call (`src/nodes/llm.rs:66-71`), so every existing key keeps its meaning.
-- `--diff` (item 01) explains a key change through five recorded hashes, and Decision 01.3 leaves tools out of them. After this item, two version-1 lines for a tool-using node can differ in key while all five hashes match; item 01 does not say what `--diff` reports then (its "changed, without a reason" fallback covers only version-0 lines). Open question 1.
+- `--diff` (item 01) explains a key change through five recorded hashes, and Decision 01.3 leaves tools out of them. So when only a node's tools change (its `.wasm` hash, declaration or a granted folder), its key changes while all five hashes match; `--diff` then reports the node as changed with no reason (Decision 07.13, item 01 AC6a).
 - "Do NOT add `unsafe`" / "No `unsafe` without a `// SAFETY:` comment": the embedding must not need `unsafe` in dag-agent's own code.
 - `tokio::spawn` closures stay `Send`; WASM execution is CPU-bound and must not block the async runtime's worker threads.
 - Lightweight goal: met only through the off-by-default feature (AC1, AC2).
@@ -94,10 +95,11 @@ Recorded from the person's answers on 2026-12-18.
 - **07.10 Granted folders in the key (answered 2026-12-18):** add the SHA-256 of each granted folder's contents (sorted relative paths plus file bytes) to the key. A granted folder is capped at 50 MiB in total; a bigger folder is a load-time error. Modification times are not used: they differ between machines and would break CI replays.
 - **07.11 Dependency on item 06 (accepted 2026-12-18):** this item depends on 06, which creates the README "Optional features" section that AC13 adds `wasm-tools` to.
 - **07.12 Cache format version (answered 2026-12-18, Decision 01.11):** this item adds only optional fields to cache lines and stays at format version 1.
+- **07.13 `--diff` when only tools change (answered 2026-12-18):** report the node as changed with no reason, as item 01 does for version-0 lines. No tools hash is recorded (item 01, Decision 01.13).
 
 ## Open questions
 
-1. When a tool-using node's key changes because of its tools (the `.wasm` hash, the tool declaration or a granted folder) while item 01's five recorded hashes all match, what should `--diff` report? (a) "changed" without a reason, as item 01 does for version-0 lines, with no new field; or (b) record a sixth, optional tools hash so `--diff` can say "tools changed". Option (a) adds a version-1 case to item 01's AC6; option (b) revises Decision 01.3 and item 01's AC2 ("exactly five"). Either way it is yours to decide; either way the lines stay at version 1 (Decision 07.12).
+None.
 
 ## How
 
