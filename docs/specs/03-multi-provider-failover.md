@@ -5,7 +5,7 @@
 
 ## What
 
-A pipeline defines named OpenAI-compatible providers once (for example `[providers.primary]` and `[providers.backup]`), and a node lists the ones it may use in order (`providers = ["primary", "backup"]`). When the first provider is down (it still fails after the retries from item 02), the node is served by the next one, the run continues, stderr names the node and the provider that served it, and the cache records which provider answered. A replay returns the same response without contacting any provider. `--strict` turns any failover into a failed run.
+A pipeline defines named OpenAI-compatible providers once (for example `[providers.primary]` and `[providers.backup]`), each with its own retry settings, and a node lists the ones it may use in order (`providers = ["primary", "backup"]`). Item 02's `[provider]` keeps working as shorthand for a single provider named `default`. When the first provider is down (a request hangs past 20 s, or it still fails after item 02's retries), the node is served by the next one, the run continues, stderr names the node and the provider that served it, and the cache records which provider and model answered. A replay returns the same response without contacting any provider. A node may opt in to a different model on a fallback with `model_overrides`. `--strict` turns any failover into a failed run.
 
 ## Why
 
@@ -19,9 +19,9 @@ The cache constraint (from the backlog, confirmed): the model string is part of 
 
 | Goal | Effect (+ / 0 / −) | Reason |
 |---|---|---|
-| Faster | 0 | No change on the success path or on replay. During an outage, a run completes instead of failing. |
-| Reliable | + | A single provider outage no longer fails the run; `--strict` lets CI treat a failover as a failure. |
-| Lightweight | 0 | Adds configuration and one optional cache field. No new dependency: only OpenAI-compatible endpoints are in scope (Decision 03.4), which rig already supports. |
+| Faster | 0 | No change on the success path or on replay. During an outage, a run completes instead of failing; with a hanging primary, the fallback is reached after 20 s instead of the node failing at the budget. |
+| Reliable | + | A single provider outage, including a hanging one under the default 60 s budget, no longer fails the run; `--strict` lets CI treat a failover as a failure; a missing `default_provider` is caught at load time. |
+| Lightweight | 0 | Adds configuration and optional cache fields (served provider and model). No new dependency: only OpenAI-compatible endpoints are in scope (Decision 03.4), which rig already supports. |
 
 ## Why Rust helps here
 
@@ -34,56 +34,63 @@ Nothing specific. Failover is control flow; Python does it as easily.
 - Native (non-OpenAI-compatible) provider APIs (Decision 03.4).
 - Retries within one provider (item 02).
 - Failing over on 401, 403 or any other 4xx error (Decision 03.2).
+- Relying on the order of provider tables in the TOML file (Decision 03.9).
 
 ## Acceptance criteria
 
-- [ ] AC1 — With providers A then B listed for a node, `timeout_ms = 120000` (enough for 3 × 30 s attempts on A, item 02's worst-case backoff and one call to B), and A answering every request with 503, the node is served by B and the run exits 0. A receives exactly 3 requests (item 02's default attempt count), B receives 1. The same holds when A answers 429, when A refuses the connection, and when every request to A hangs past item 02's 30 s per-attempt timeout. (checked by: `tests/failover.rs::falls_over_to_next_provider`, one case each for 503, 429, refused connection and hang; two mock servers with request counters; hang case under `tokio::time::pause`)
+- [ ] AC1 — With the default `timeout_ms = 60000`, providers A then B listed for a node, and A answering every request with 503, the node is served by B and the run exits 0; A receives exactly 3 requests (item 02's default attempt count), B receives 1. The same counts hold when A answers 429 or refuses the connection. When every request to A hangs, A receives exactly 1 request, abandoned at 20 s and not retried, and B is called with the remaining 40 s and serves the node. (checked by: `tests/failover.rs::falls_over_to_next_provider`, one case each for 503, 429 and refused connection; `tests/failover.rs::hang_goes_straight_to_next_provider`; two mock servers with request counters, under `tokio::time::pause`)
 - [ ] AC2 — After a failover, stderr contains exactly one warning line for that node naming the node and the provider that served it (B), and the exit code is 0. With `--strict`, the same run exits non-zero. A run with no failover prints no such warning and exits 0 with or without `--strict`. (checked by: `tests/failover.rs::failover_warns_and_exits_zero`, `tests/failover.rs::strict_fails_on_failover`, `tests/failover.rs::strict_is_silent_without_failover`)
-- [ ] AC3 — The cache line for that node is stored under the key of the node's *requested* model and records the provider that served it. (checked by: `tests/failover.rs::cache_records_requested_key_and_served_by`)
-- [ ] AC4 — A `--replay` of that cache with both mock servers stopped prints the same output as the live run, byte for byte, and makes 0 requests. (checked by: `tests/failover.rs::failover_response_replays_offline`)
-- [ ] AC5 — When every provider in the list fails, the node fails with `NodeError::ProviderError` whose message lists each provider tried and its last error. (checked by: `tests/failover.rs::all_providers_failing_is_reported`)
+- [ ] AC3 — The cache line for that node is stored under the key of the node's *requested* model and records the provider and the model that served it. (checked by: `tests/failover.rs::cache_records_requested_key_and_served_by`)
+- [ ] AC4 — A `--replay` of that cache with both mock servers running prints the same output as the live run, byte for byte, and both servers' request counters stay at 0. (checked by: `tests/failover.rs::failover_response_replays_offline`)
+- [ ] AC5 — When every provider in the list fails with errors (not by running out of budget), the node fails with `NodeError::ProviderError` whose message lists each provider tried and its last error. When the last provider's attempt instead hits the 20 s cap, the node fails with `NodeError::Timeout` naming the attempts and providers, as a single provider does in item 02's AC9. (checked by: `tests/failover.rs::all_providers_failing_is_reported`, `tests/failover.rs::all_providers_hanging_is_timeout`, the latter with A and B both hanging under the default 60 s budget and `tokio::time::pause`)
 - [ ] AC6 — When A answers 400, 401, 403 or 404, the node fails with `NodeError::ProviderError` naming A, and B receives 0 requests. (checked by: `tests/failover.rs::client_errors_do_not_fail_over`, one case per status)
-- [ ] AC7 — A node with no `providers` list uses the first provider defined in the pipeline file, by order in the file. (checked by: `tests/failover.rs::default_is_first_defined_provider`, with the providers defined in non-alphabetical order)
-- [ ] AC8 — Same model by default: without the node's opt-in, every provider in its list receives the node's own model name, and a configuration under which a fallback would serve a different model name fails `--validate` with an error naming the node and the provider. With the opt-in, the fallback serves its model and AC3 still holds (key of the requested model; served-by records provider and model). Where the other model name is declared is Open question 4. (checked by: `tests/failover.rs::different_model_needs_opt_in`, `--validate` exit code non-zero without the opt-in and 0 with it)
-- [ ] AC9 — A pipeline that defines no providers (every existing pipeline) behaves exactly as before: same keys, same cache lines apart from the optional new field, and `ci/baseline.jsonl` replays to `ci/expected.txt`. (checked by: `src/replay/mod.rs::tests::key_is_sha256_of_all_fields` unchanged; the CI replay, `cargo run --release -- --config pipeline.toml --replay --cache ci/baseline.jsonl > actual.txt && diff ci/expected.txt actual.txt`, exit code 0 (`.github/workflows/dag-agent.yml:15-16`))
-- [ ] AC10 — `--diff` between a run served by A and one served by B for the same node shows the response diff and names the serving provider on each side. (checked by: `tests/failover.rs::diff_names_serving_provider`)
-- [ ] AC11 — The node's single time budget (item 02, Decision 02.4) covers all providers: with `timeout_ms = 500` and both A and B always answering 503, the node fails within 600 ms. (checked by: `tests/failover.rs::budget_covers_all_providers`)
+- [ ] AC7 — Default provider: a node with no `providers` list uses the default provider. With exactly one provider defined (as `[provider]` or as one `[providers.<name>]`), that provider is the default. With two or more, the top-level `default_provider = "<name>"` selects it, and a file without it fails `--validate` with an error naming `default_provider`. A `default_provider` or a node `providers` entry that names an undefined provider fails `--validate` naming it. (checked by: `tests/failover.rs::single_provider_is_default`, `tests/failover.rs::default_provider_selects`, `tests/failover.rs::missing_default_provider_is_rejected`, `tests/failover.rs::unknown_provider_name_is_rejected`)
+- [ ] AC8 — One schema: a file that has both `[provider]` and `[providers.<name>]` fails `--validate` with an error naming both. A file with only `[provider]` loads and behaves as in item 02, with the provider named `default`. (checked by: `tests/failover.rs::shorthand_and_full_form_together_are_rejected`, `tests/failover.rs::shorthand_still_works`)
+- [ ] AC9 — Retry settings per provider: with A's entry setting 5 attempts and B's entry setting none, A receives exactly 5 requests and B uses item 02's defaults (3 attempts, 500 ms base, 8 s cap). (checked by: `tests/failover.rs::retry_settings_are_per_provider`)
+- [ ] AC10 — Model overrides: without a `model_overrides` entry, every provider in the node's list receives the node's own model name. With `model_overrides = { B = "<model>" }` on the node, B receives `<model>`, A still receives the node's model, the cache key is that of the node's requested model, and the cache line records B and `<model>` as provider and served model. A `model_overrides` key that names a provider not in the node's list fails `--validate`. (checked by: `tests/failover.rs::same_model_without_override`, `tests/failover.rs::override_serves_other_model`, `tests/failover.rs::override_for_unlisted_provider_is_rejected`)
+- [ ] AC11 — A pipeline that defines no providers (every existing pipeline) behaves exactly as before: same keys, same cache lines apart from the optional new fields, and `ci/baseline.jsonl` replays to `ci/expected.txt`. (checked by: `src/replay/mod.rs::tests::key_is_sha256_of_all_fields` unchanged; the CI replay, `cargo run --release -- --config pipeline.toml --replay --cache ci/baseline.jsonl > actual.txt && diff ci/expected.txt actual.txt`, exit code 0 (`.github/workflows/dag-agent.yml:15-16`))
+- [ ] AC12 — `--diff` between a run served by A and one served by B for the same node shows the response diff and names the serving provider on each side. (checked by: `tests/failover.rs::diff_names_serving_provider`)
+- [ ] AC13 — The node's single time budget (item 02, Decision 02.4) covers all providers: with `timeout_ms = 500` and both A and B always answering 503, the node fails within 500 ms + 100 ms of paused time. When the budget runs out during an attempt, the error is `NodeError::Timeout` naming the attempts made and the providers they went to (Decision 02.11). (checked by: `tests/failover.rs::budget_covers_all_providers`, under `tokio::time::pause`)
 
 ## Constraints from CLAUDE.md
 
 - Every LLM call goes through `ResponseCache`: failover happens inside the executor wrapped by `CachedExecutor` (`src/replay/mod.rs:178-183`), so a hit never triggers any provider.
-- Same inputs + same cache → same outputs: the key does not depend on which provider served, so a replay finds the entry whatever happened live. The "served by" field is recorded for people and `--diff`; it must not be part of the lookup.
-- Cache format: the new field is optional when read. Lines without it (including all of `ci/baseline.jsonl`) must still parse, since unparseable lines are skipped as misses (`src/replay/mod.rs:92`). It should use item 01's format-version field rather than a marker of its own.
+- Same inputs + same cache → same outputs: the key does not depend on which provider or model served, so a replay finds the entry whatever happened live. The served provider and model are recorded for people and `--diff`; they are not part of the lookup.
+- Cache format: the new fields are optional when read. Lines without them (including all of `ci/baseline.jsonl`) must still parse, since unparseable lines are skipped as misses (`src/replay/mod.rs:92`). They use item 01's format-version field rather than a marker of their own.
 - Topological sort and cycle rejection are untouched.
 
 ## Risks and catches
 
 - Recording "served by" needs a public API change: `NodeExecutor::execute` returns only `Result<String, NodeError>` (`src/engine/mod.rs:18-28`) and `ResponseCache::put` takes only key, node ID and response (`src/replay/mod.rs:107`), so neither `CachedExecutor` (`src/replay/mod.rs:181-182`) nor the TUI's `RecordingExecutor` (`src/ui/runner.rs:147-148`) can learn which provider answered. Decision 03.6 accepts the breaking change because nothing is published; it must land before item 06 freezes the API.
-- With the opt-in from Decision 03.3, a later replay returns a different model's answer for the requested one. That is correct for determinism but must stay visible (AC3, AC10).
+- With `model_overrides`, a later replay returns a different model's answer for the requested one. That is correct for determinism but must stay visible (AC3, AC10, AC12).
 - A failover response is cached, so later runs with the same cache also return it instead of retrying the primary; a live run refuses an existing cache file (`src/main.rs:309-320`), which limits this to `--replay` and the TUI's replay mode.
-- The TUI's `RecordingExecutor` writes cache lines itself (`src/ui/runner.rs:139-148`); it must record "served by" too.
-- A slow first provider can use the whole node budget and leave no time for the next (AC11 pins the budget, not a share per provider). Under the default budget (`timeout_ms = 60000`, `src/config/mod.rs:75`), a primary that hangs never fails over: two 30 s attempts (Decision 02.7) use the whole budget, so the next provider is never tried. Failover on hangs works only with a larger `timeout_ms`, as in AC1.
-- "First provider" means first in the file (AC7). `Dag` is deserialised with serde (`src/config/mod.rs:13-15`) and the config module uses `HashMap` (`src/config/mod.rs:5`); a TOML table read into a `HashMap` loses its order, so the How must read providers into an order-preserving structure.
-- The `model` string today mixes provider and model (`openai:auto`, `src/config/mod.rs:39`), and the planner always emits `openai:auto` (`src/planner.rs:19`). Named providers must fit with that prefix.
+- The TUI's `RecordingExecutor` writes cache lines itself (`src/ui/runner.rs:139-148`); it must record the served provider and model too.
+- A slow (not hanging) primary can still use most of the budget: three 503 answers that each take 19 s use 57 s plus up to 1.5 s of backoff, leaving the fallback about 1.5 to 3 s under the default budget. R1 bounds hangs, not slow errors.
+- `Dag` rejects unknown fields (`src/config/mod.rs:13-15`), so a pipeline using `[providers.*]`, `default_provider`, a node `providers` list or `model_overrides` fails to load in older binaries.
+- The toml crate does not preserve table order by default and the config module uses `HashMap` (`src/config/mod.rs:5`); this is why the default provider is named explicitly (Decision 03.9) rather than taken as the first table.
+- The `model` string today mixes provider and model (`openai:auto`, `src/config/mod.rs:39`), and the planner always emits `openai:auto` (`src/planner.rs:19`). Whether a `model_overrides` value carries the same `openai:` prefix is a format detail for the How; AC10 only fixes which model name reaches the provider.
 - `--strict`'s exact non-zero exit code is left to the How; AC2 checks only that it is not 0.
 
 ## Decisions
 
 Recorded from the person's answers on 2026-12-18.
 
-- **03.1 Provider list:** named providers defined at pipeline level, for example `[providers.primary]`. Each node may list an ordered fallback, for example `providers = ["primary", "backup"]`. Nodes without a list use the first provider.
-- **03.2 Failover trigger:** fail over on connection errors, timeouts, and 429 or 5xx after item 02's retries are used up. Never on 401, 403 or other 4xx errors.
-- **03.3 Model:** by default a fallback must serve the same model name. A different model is allowed only when the node opts in explicitly.
+- **03.1 Provider list:** named providers defined at pipeline level, for example `[providers.primary]`. Each node may list an ordered fallback, for example `providers = ["primary", "backup"]`. (Revised by R2 and 03.9: "nodes without a list use the first provider" became the default-provider rule.)
+- **03.2 Failover trigger:** fail over on connection errors, timeouts, and 429 or 5xx after item 02's retries are used up. Never on 401, 403 or other 4xx errors. (Revised by R1: a timeout is not retried and goes straight to the next provider.)
+- **03.3 Model:** by default a fallback must serve the same model name. A different model is allowed only when the node opts in explicitly (03.10).
 - **03.4 Scope:** OpenAI-compatible endpoints only.
 - **03.5 Exit status:** exit 0 and print a warning naming the node and the provider that served it. A `--strict` flag makes a failover exit non-zero.
 - **03.6 API change:** a breaking change to `NodeExecutor` is acceptable, because nothing is published yet. Item 03 must land before item 06.
+- **R1 Per-attempt cap and timeouts (revision of 02.7 and 03.2):** each attempt is capped at the smaller of the remaining budget and 20 s. A timeout is never retried on the same provider: it goes straight to the next provider. Retries on the same provider are only for connection errors, 429 and 5xx. With the default 60 s budget, a hanging primary leaves the fallback 40 s.
+- **R2 One schema (revision of 02.1 and 03.1):** `[provider]` is shorthand for a single provider named `default`. `[providers.<name>]` is the full form. Using both in one file is a validation error. Item 02 implements only the shorthand; item 03 adds the full form without breaking it.
+- **03.8 Retry settings:** they belong to each provider entry; anything omitted takes the defaults from 02.3.
+- **03.9 Default provider:** with a single provider, it is the default. With several, a top-level `default_provider = "<name>"` is required, and its absence is a validation error. Table order is not relied on.
+- **03.10 Fallback model name:** a per-node table, `model_overrides = { <provider> = "<model>" }`. An entry there is the opt-in from 03.3. The cache key keeps the requested model, and the served model is recorded separately.
 
 ## Open questions
 
-1. Item 02 adds a single `[provider]` section (`base_url`, `api_key_env`, retry settings) and lets `DAG_AGENT_BASE_URL` override it. How does that relate to `[providers.<name>]`: is `[provider]` shorthand for one provider named, say, `default`; is it replaced by `[providers.*]`; or may a file have both? And does `DAG_AGENT_BASE_URL` override every named provider, only the first, or none?
-2. Do retry settings (item 02's attempt count and backoff) live per named provider or once per pipeline?
-3. When no provider is defined at all (every existing pipeline), what is "the first provider" of Decision 03.1? AC9 assumes the item 02 endpoint (`[provider]`, `DAG_AGENT_BASE_URL` or the default).
-4. With the opt-in of Decision 03.3, where is the fallback's other model name declared: on the `[providers.<name>]` entry, on the node per provider, or elsewhere? And does it keep the `openai:` prefix of today's `model` string (`src/config/mod.rs:39`)?
+1. `DAG_AGENT_BASE_URL` overrides the endpoint of `[provider]` (Decision 02.1), that is, of the provider named `default`. With the full form, does it override only a provider named `default`, the `default_provider`, every provider, or none?
+2. When a provider answers 429 or 503 with a `Retry-After` longer than the remaining budget, Decision 02.10 says the node fails at once with `Timeout`. With a fallback listed, should the node fail at once, or fail over to the next provider? A primary with an exhausted quota (e.g. `429` with `Retry-After: 3600`) is one of the cases this item is meant to fix (Why), so failing at once would leave it unfixed. No AC covers this until it is answered.
 
 ## How
 

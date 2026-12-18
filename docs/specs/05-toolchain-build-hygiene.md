@@ -63,7 +63,7 @@ Specific and measurable: release-profile settings (LTO, `strip`, `codegen-units`
 - The size figures were taken from an existing build, not a fresh one; the How must re-measure from a clean build before claiming AC4. The 10 MiB target needs about 23 % off today's stripped size; release-profile settings alone may not reach it, in which case the How must report the measured size rather than change the target.
 - New clippy lints on the latest stable can fail CI with `-D warnings` without any change to the code. That is the intended signal, but it can arrive on an unrelated pull request.
 - Minor-version pins that are *lower* than what `Cargo.lock` resolves are harmless; pins that are *higher* would force upgrades. AC2 guards this.
-- Making the TUI optional touches `src/lib.rs:9` (`pub mod ui`) and `src/main.rs:22` (`use dag_agent::ui`), so both need `#[cfg(feature = "tui")]`; item 06 decides what is public.
+- Making the TUI optional touches `src/lib.rs:9` (`pub mod ui`) and `src/main.rs:22` (`use dag_agent::ui`), so both need `#[cfg(feature = "tui")]`. Item 06 later moves `ui` into the binary crate (its Decision R3); the `tui` feature gate moves with it.
 - CLAUDE.md says "Rust 1.97.1+" and the README badge says "1.97+" (`README.md:7`) while the text says 1.97.1 (`README.md:32`); the declared `rust-version` makes these agree.
 
 ## Decisions
@@ -75,6 +75,7 @@ Recorded from the person's answers on 2026-12-18.
 - **05.3 Panic strategy:** no `panic = "abort"`. It would kill the whole process when one spawned task panics, which a future server mode cannot afford.
 - **05.4 CI profile:** CI uses the dev profile for tests and clippy, and builds release only for the size check.
 - **05.5 TUI feature:** the TUI becomes a Cargo feature named `tui`, on by default, in this item.
+- **05.6 One release build in CI (accepted reading, 2026-12-18):** CI builds the release profile once, in the size-check job, and runs the release replay diff with that same binary (AC6).
 
 ## Open questions
 
