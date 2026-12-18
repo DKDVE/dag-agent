@@ -21,7 +21,7 @@
 
 | Goal | Effect (+ / 0 / −) | Reason |
 |---|---|---|
-| Faster | 0 | Each repair is one more LLM call (3 more by default, at most 10 with `--max-repairs`), but it replaces a manual re-run that would cost the same call or more. Worst case with defaults: 4 calls, each bounded by the 60 s planner budget (retries on connection errors, 429 and 5xx included), about 240 s; with `--max-repairs 10`, about 660 s. A hung request costs at most 20 s once, since a timeout ends the loop (AC3). Replayed plans make no calls. |
+| Faster | 0 | Each repair is one more LLM call (3 more by default, at most 10 with `--max-repairs`), but it replaces a manual re-run that would cost the same call or more. Worst case with defaults: 4 calls, each bounded by the 60 s planner budget (retries on connection errors, 429 and 5xx included), about 240 s; with `--max-repairs 10`, about 660 s. A hung request costs at most one 60 s budget, once, since a timeout ends the loop (AC3). Replayed plans make no calls. |
 | Reliable | + | Fewer failed `plan` commands; every plan session, `--dry-run` included, is replayable; the README's one exception to "every LLM call goes through ResponseCache" disappears. |
 | Lightweight | 0 | No new dependency; reuses `Planner`, `ResponseCache`, config validation and the `toml` crate already in use (`Cargo.toml:12`). |
 
