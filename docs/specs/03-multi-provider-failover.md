@@ -5,7 +5,7 @@
 
 ## What
 
-A pipeline defines named OpenAI-compatible providers once (for example `[providers.primary]` and `[providers.backup]`), each with its own retry settings, and a node lists the ones it may use in order (`providers = ["primary", "backup"]`). Item 02's `[provider]` keeps working as shorthand for a single provider named `default`. When the first provider is down (a request hangs past 20 s, it asks for a `Retry-After` longer than the remaining budget, or it still fails after item 02's retries), the node is served by the next one, the run continues, stderr names the node and the provider that served it, and the cache records which provider and model answered. A replay returns the same response without contacting any provider. A node may opt in to a different model on a fallback with `model_overrides`. `--strict` turns any failover into a failed run.
+A pipeline defines named OpenAI-compatible providers once (for example `[providers.primary]` and `[providers.backup]`), each with its own retry settings, and a node lists the ones it may use in order (`providers = ["primary", "backup"]`). Item 02's `[provider]` keeps working as shorthand for a single provider named `default`. When the first provider is down (a request hangs past 20 s, it asks for a `Retry-After` longer than the remaining budget, its next backoff would end past the deadline, or it still fails after item 02's retries), the node is served by the next one, the run continues, stderr names the node and the provider that served it, and the cache records which provider and model answered. A replay returns the same response without contacting any provider. A node may opt in to a different model on a fallback with `model_overrides`. `--strict` turns any failover into a failed run.
 
 ## Why
 
@@ -53,13 +53,13 @@ Nothing specific. Failover is control flow; Python does it as easily.
 - [ ] AC11 — A pipeline that defines no providers (every existing pipeline) behaves exactly as before: same keys, same cache lines apart from the optional new fields, and `ci/baseline.jsonl` replays to `ci/expected.txt`. (checked by: `src/replay/mod.rs::tests::key_is_sha256_of_all_fields` unchanged; the CI replay, `cargo run --release -- --config pipeline.toml --replay --cache ci/baseline.jsonl > actual.txt && diff ci/expected.txt actual.txt`, exit code 0 (`.github/workflows/dag-agent.yml:15-16`))
 - [ ] AC12 — `--diff` between a run served by A and one served by B for the same node shows the response diff and names the serving provider on each side. (checked by: `tests/failover.rs::diff_names_serving_provider`)
 - [ ] AC12a — `DAG_AGENT_BASE_URL` overrides the `base_url` of the default provider only: the `[provider]` shorthand's `default`, or the provider named by `default_provider`. With providers `primary` (default) and `backup`, the variable set to a third mock, and `primary` failing with 503: `primary`'s requests go to the third mock, and `backup`'s go to `backup`'s own `base_url`. (checked by: `tests/failover.rs::env_overrides_default_provider_only`)
-- [ ] AC13 — The node's single time budget (item 02, Decision 02.4) covers all providers: with `timeout_ms = 500` and both A and B always answering 503, the node fails within 500 ms + 100 ms of paused time; whether B is tried and which error results depend on Open question 1. When the budget runs out during an attempt, the error is `NodeError::Timeout` naming the attempts made and the providers they went to (Decision 02.11). (checked by: `tests/failover.rs::budget_covers_all_providers`, under `tokio::time::pause`)
+- [ ] AC13 — The node's single time budget (item 02, Decision 02.4) covers all providers: with `timeout_ms = 500` and both A and B always answering 503, the node fails within 500 ms + 100 ms of paused time. When the next computed backoff on A would end past the deadline, A's turn ends without sleeping and B is called at once, so B receives at least 1 request; when B's turn ends the same way, the node fails with `NodeError::ProviderError` naming each provider and why its turn ended (e.g. `primary: 503, backoff 412 ms exceeds remaining budget 230 ms`) (Decision 03.13). When the budget runs out during an attempt, the error is `NodeError::Timeout` naming the attempts made and the providers they went to (Decision 02.11). (checked by: `tests/failover.rs::budget_covers_all_providers`, with item 02's injected random source set so A's next backoff ends past the deadline, under `tokio::time::pause`)
 
 ## Constraints from CLAUDE.md
 
 - Every LLM call goes through `ResponseCache`: failover happens inside the executor wrapped by `CachedExecutor` (`src/replay/mod.rs:178-183`), so a hit never triggers any provider.
 - Same inputs + same cache → same outputs: the key does not depend on which provider or model served, so a replay finds the entry whatever happened live. The served provider and model are recorded for people and `--diff`; they are not part of the lookup.
-- Cache format: the new fields are optional when read. Lines without them (including all of `ci/baseline.jsonl`) must still parse, since unparseable lines are skipped as misses (`src/replay/mod.rs:92`). They use item 01's format-version field rather than a marker of their own.
+- Cache format: the new fields (such as who served the response) are optional when read, and lines stay at cache format version 1 (Decision 01.11): lines without them, including all of `ci/baseline.jsonl`, must still parse, and binaries built before this item must still read this item's caches rather than refuse them (item 01, AC9).
 - Topological sort and cycle rejection are untouched.
 
 ## Risks and catches
@@ -79,7 +79,7 @@ Nothing specific. Failover is control flow; Python does it as easily.
 Recorded from the person's answers on 2026-12-18.
 
 - **03.1 Provider list:** named providers defined at pipeline level, for example `[providers.primary]`. Each node may list an ordered fallback, for example `providers = ["primary", "backup"]`. (Revised by R2 and 03.9: "nodes without a list use the first provider" became the default-provider rule.)
-- **03.2 Failover trigger:** fail over on connection errors, timeouts, and 429 or 5xx after item 02's retries are used up. Never on 401, 403 or other 4xx errors. (Revised by R1: a timeout is not retried and goes straight to the next provider; and by 03.11: an over-budget `Retry-After` also fails over at once.)
+- **03.2 Failover trigger:** fail over on connection errors, timeouts, and 429 or 5xx after item 02's retries are used up. Never on 401, 403 or other 4xx errors. (Revised by R1: a timeout is not retried and goes straight to the next provider; by 03.11: an over-budget `Retry-After` also fails over at once; and by 03.13: so does a backoff that would end past the deadline.)
 - **03.3 Model:** by default a fallback must serve the same model name. A different model is allowed only when the node opts in explicitly (03.10).
 - **03.4 Scope:** OpenAI-compatible endpoints only.
 - **03.5 Exit status:** exit 0 and print a warning naming the node and the provider that served it. A `--strict` flag makes a failover exit non-zero.
@@ -91,10 +91,12 @@ Recorded from the person's answers on 2026-12-18.
 - **03.10 Fallback model name:** a per-node table, `model_overrides = { <provider> = "<model>" }`. An entry there is the opt-in from 03.3. The cache key keeps the requested model, and the served model is recorded separately.
 - **03.11 Over-budget `Retry-After` (answered 2026-12-18, revises 02.10; same decision as 02.12):** an over-budget `Retry-After` ends that provider's turn, not the node. If another provider is left, fail over to it straight away. Only when no provider is left does the node fail, with `NodeError::ProviderError`, not `Timeout`. The message names the provider, the status and the `Retry-After` value, e.g. "primary: 429, Retry-After 3600 s exceeds remaining budget 55 s".
 - **03.12 `DAG_AGENT_BASE_URL` with named providers (answered 2026-12-18):** it overrides the `base_url` of the default provider only: the `[provider]` shorthand's `default`, or the one named by `default_provider`. Fallback providers are never overridden. Per-provider environment variables are a non-goal. The same rule covers `plan --refine`.
+- **03.13 Backoff past the deadline (answered 2026-12-18):** fail over at once. A computed backoff that would end past the node's deadline ends that provider's turn, exactly like an over-budget `Retry-After` (03.11). Only when no provider is left does the node fail, with `NodeError::ProviderError` naming each provider and why its turn ended.
+- **03.14 Cache format version (answered 2026-12-18, Decision 01.11):** this item adds only optional fields to cache lines and stays at format version 1.
 
 ## Open questions
 
-1. Item 02 never starts a computed backoff sleep whose end lies past the node's deadline (02 AC8). With another provider left, should that end the provider's turn and fail over at once, like an over-budget `Retry-After` (03.11), or fail the node? With a small budget (e.g. `timeout_ms = 500`) this decides whether the fallback is ever tried. AC13's error for its 503/503 case depends on the answer.
+None.
 
 ## How
 

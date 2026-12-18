@@ -1,7 +1,7 @@
 # 07 — WASM sandbox for tools
 
 **Status:** In review
-**Backlog item:** 07 · **Depends on:** 01 (format-version field for cache lines), 06 (README "Optional features" section)
+**Backlog item:** 07 · **Depends on:** 01 (`ResponseCache::key_for`, and the cache format-version policy), 06 (README "Optional features" section)
 
 ## What
 
@@ -57,7 +57,9 @@ Specific: wasmtime is written in Rust and embeds in-process as a library, with f
 
 - Every LLM call goes through `ResponseCache`: a tool-using node is still one executor call wrapped by `CachedExecutor` (`src/replay/mod.rs:178-183`). On a hit nothing runs: neither the model nor any tool.
 - Same inputs + same cache → same outputs: the key covers the module hash, the declaration and the contents of granted folders (AC9), so a changed tool or input file does not replay a stale answer. Modification times are excluded, so the same files give the same key on every machine, including CI. Without clock, randomness or network, a tool is a deterministic function of its input, its module and the files it is granted.
-- Cache format: the recorded tool calls are an optional field on read (using item 01's format-version field), so `ci/baseline.jsonl` keeps replaying; keys of tool-less nodes stay byte-identical.
+- Cache format: the recorded tool calls are an optional field on read, and lines stay at cache format version 1 (Decision 01.11), so `ci/baseline.jsonl` keeps replaying and binaries built before this item still read its caches; keys of tool-less nodes stay byte-identical.
+- Adding tool data to the key (AC9) is not a change in the meaning of an existing field under Decision 01.11: no earlier binary can have cached a response for a node with tools, since it rejects such a node before any call (`src/nodes/llm.rs:66-71`), so every existing key keeps its meaning.
+- `--diff` (item 01) explains a key change through five recorded hashes, and Decision 01.3 leaves tools out of them. After this item, two version-1 lines for a tool-using node can differ in key while all five hashes match; item 01 does not say what `--diff` reports then (its "changed, without a reason" fallback covers only version-0 lines). Open question 1.
 - "Do NOT add `unsafe`" / "No `unsafe` without a `// SAFETY:` comment": the embedding must not need `unsafe` in dag-agent's own code.
 - `tokio::spawn` closures stay `Send`; WASM execution is CPU-bound and must not block the async runtime's worker threads.
 - Lightweight goal: met only through the off-by-default feature (AC1, AC2).
@@ -91,10 +93,11 @@ Recorded from the person's answers on 2026-12-18.
 - **07.9 Documentation (answered 2026-12-18):** document `wasm-tools` in the README under "Optional features", marked experimental.
 - **07.10 Granted folders in the key (answered 2026-12-18):** add the SHA-256 of each granted folder's contents (sorted relative paths plus file bytes) to the key. A granted folder is capped at 50 MiB in total; a bigger folder is a load-time error. Modification times are not used: they differ between machines and would break CI replays.
 - **07.11 Dependency on item 06 (accepted 2026-12-18):** this item depends on 06, which creates the README "Optional features" section that AC13 adds `wasm-tools` to.
+- **07.12 Cache format version (answered 2026-12-18, Decision 01.11):** this item adds only optional fields to cache lines and stays at format version 1.
 
 ## Open questions
 
-None.
+1. When a tool-using node's key changes because of its tools (the `.wasm` hash, the tool declaration or a granted folder) while item 01's five recorded hashes all match, what should `--diff` report? (a) "changed" without a reason, as item 01 does for version-0 lines, with no new field; or (b) record a sixth, optional tools hash so `--diff` can say "tools changed". Option (a) adds a version-1 case to item 01's AC6; option (b) revises Decision 01.3 and item 01's AC2 ("exactly five"). Either way it is yours to decide; either way the lines stay at version 1 (Decision 07.12).
 
 ## How
 
