@@ -52,6 +52,7 @@
 - Only a person sets `Approved`, `Plan approved` and `Done`. Never set them yourself
 - Commands: /write-specs (specs only), /next-feature (one stage of one item), /verify (full gate)
 - Subagents: spec-reviewer (before a spec goes to a person), rust-reviewer (before Ready to merge)
+- Questions that only affect how a later item is built go in that spec's Open questions marked "(plan stage)"; they don't block approval and don't start a new review round
 - Work on feat/NN-slug branches. Commit locally; never push, merge or open a pull request
 - Never edit ci/baseline.jsonl or ci/expected.txt (a hook blocks it); a person re-records them
 - Every feature is judged on three goals: faster, reliable, lightweight. A cost to one needs a containment plan (e.g. a Cargo feature off by default)
