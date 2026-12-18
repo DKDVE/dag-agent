@@ -5,7 +5,7 @@
 
 ## What
 
-`dag-agent --diff run1.jsonl run2.jsonl` reports each node once and says what changed and why: which of its inputs, model, preamble, `max_tokens` or source document differ between the two runs, and a unified diff of its response. Today a node whose prompt changed shows up as one `removed` line and one `added` line, with no reason and no response diff.
+`dag-agent --diff run1.jsonl run2.jsonl` reports each node once and says what changed and why: which of its input, model, preamble, `max_tokens` or source document differ between the two runs, whether an input changed only because an upstream node's response changed, and a unified diff of its response. Today a node whose prompt changed shows up as one `removed` line and one `added` line, with no reason and no response diff. Cache files written before this change still diff as they do today, with a note saying which file is in the old format.
 
 ## Why
 
@@ -17,9 +17,9 @@
 
 | Goal | Effect (+ / 0 / −) | Reason |
 |---|---|---|
-| Faster | 0 | A few extra SHA-256 hashes per cache write; negligible next to an LLM call. No change to lookup. |
-| Reliable | + | Diff output names the cause of a change; no change to which responses a replay returns. |
-| Lightweight | 0 | Cache lines grow by a fixed number of hex hashes (about 64 bytes each). No new dependency: `sha2` and `similar` are already used (`Cargo.toml:17`, `Cargo.toml:23`). |
+| Faster | 0 | Five extra SHA-256 hashes per cache write; negligible next to an LLM call. No change to lookup. |
+| Reliable | + | Diff output names the cause of a change, and tells a node's own change apart from an upstream one; no change to which responses a replay returns. |
+| Lightweight | 0 | Each new cache line grows by a format-version field and five 64-character hex hashes (about 400 bytes) plus the upstream information needed for AC4. No new dependency: `sha2` and `similar` are already used (`Cargo.toml:17`, `Cargo.toml:23`). |
 
 ## Why Rust helps here
 
@@ -31,39 +31,50 @@ Nothing specific. SHA-256 and line diffs are equally easy in Python; the feature
 - Incremental re-runs (re-running only the nodes whose inputs changed).
 - Semantic diffs of responses (similarity scores, LLM-judged changes).
 - Storing the full prompt text in the cache file (only hashes).
+- A machine-readable (e.g. JSON) output mode for `--diff` (Decision 01.4).
+- Reporting fields outside the cache key, such as `timeout_ms` or `tools` (Decision 01.3).
 
 ## Acceptance criteria
 
 - [ ] AC1 — For every node, `ResponseCache::key` returns the same value as before this change for the same arguments, and a `--replay` of the committed `ci/baseline.jsonl` still prints `ci/expected.txt` byte for byte. (checked by: the existing unit test `src/replay/mod.rs::tests::key_is_sha256_of_all_fields` unchanged and passing; `cargo run --release -- --config pipeline.toml --replay --cache ci/baseline.jsonl | diff ci/expected.txt -` exit code 0)
-- [ ] AC2 — A cache file written before this change (lines with only `key`, `node_id`, `response`, `ts`) is still accepted by `--replay`, and by `--diff` unless Open question 1 chooses to refuse old-format lines (then see Open question 1 for the required error and exit code). (checked by: `tests/per_node_hashing.rs::old_format_lines_still_replay_and_diff`)
-- [ ] AC3 — Two runs where only the `writer` node's preamble differs: `--diff` prints `writer` once, names `preamble` as the changed component, names `input` as changed for each downstream node whose input changed, and prints a unified diff of each changed response. It prints no `removed`/`added` lines for those nodes. Exit code 1. (checked by: `tests/per_node_hashing.rs::preamble_change_is_reported_per_node`)
-- [ ] AC4 — The same holds separately for a change to `model`, to `max_tokens` and to the `--input` document: each is named as the changed component. (checked by: `tests/per_node_hashing.rs::each_component_is_named`, one case per component)
-- [ ] AC5 — A node present in only one run is still reported as `removed` or `added`. Two identical runs give empty output and exit code 0. (checked by: existing `tests/cli.rs::diff_prints_removed_and_added_nodes` and `tests/cli.rs::diff_of_same_responses_is_empty` still passing)
-- [ ] AC6 — When either side of a node is an old-format line, no component is ever named as changed by guesswork: the output follows the pairing rule chosen in Open question 1, and either reports the components as "unknown (old cache format)" or keeps today's `removed`/`added` lines. The test covers both cases: one side old format, and both sides old format with the same node ID and different keys. (checked by: `tests/per_node_hashing.rs::old_format_components_are_unknown`, expected output fixed once Open question 1 is answered)
-- [ ] AC7 — Live runs from the CLI and from the TUI write identical component fields for the same node and inputs. (checked by: `tests/per_node_hashing.rs::cli_and_tui_write_same_components`)
+- [ ] AC2 — Every line written after this change carries format version `1` and one hash for each of input, model, preamble, `max_tokens` and document; the node ID is stored as today, in plain text (`src/replay/mod.rs:24-29`), and whether it also gets a hash is Open question 2. A line without a version field is read as version 0 and is still accepted by `--replay`. (checked by: `tests/per_node_hashing.rs::new_lines_carry_version_and_components`; `tests/per_node_hashing.rs::old_format_lines_still_replay`)
+- [ ] AC3 — Pairing: for version ≥ 1 lines, `--diff` pairs entries by node ID; when a file holds several version ≥ 1 entries for one node ID, the last one in the file is used. (checked by: `tests/per_node_hashing.rs::last_entry_per_node_id_wins`, with a file holding two entries for `writer`)
+- [ ] AC4 — In `pipeline.toml` (`researcher` → `writer` → `critic`), two runs where only `writer`'s preamble differs: `--diff` prints `writer` once, names `preamble` as the changed component, and prints `critic` once with the reason "input changed because upstream `writer` changed", not as its own change. Each changed response gets a unified diff. No `removed`/`added` lines are printed for these nodes. Exit code 1. (checked by: `tests/per_node_hashing.rs::preamble_change_is_reported_per_node`)
+- [ ] AC5 — A change to `model`, to `max_tokens` and to the `--input` document is each named as the changed component. A changed `input` whose upstream responses are identical on both sides is named as `input`, without the upstream reason. (checked by: `tests/per_node_hashing.rs::each_component_is_named`, one case per component)
+- [ ] AC6 — Old format, for files that are wholly version 0 or wholly version ≥ 1 (mixed files are Open question 1): when either file is wholly version 0, nodes are compared by key as today (same key and same response: nothing printed; same key and different response: a unified diff of the response; different key: `removed` plus `added`), no component is named, and `--diff` prints to stderr exactly one note per version 0 file naming that file. Old-format input is not an error: stderr holds only those notes and no error message, stdout is byte-identical to today's output (so the existing stdout checks in `tests/cli.rs` stay valid), and the exit code is 0 for no differences and 1 for differences, as today (`src/main.rs:108`). Cases tested: one file old format; both files old format with the same node ID and different keys. (checked by: `tests/per_node_hashing.rs::old_format_falls_back_to_key_matching`)
+- [ ] AC7 — A node present in only one run is still reported as `removed` or `added`. Two identical runs give empty stdout and exit code 0. Same key with a different response still prints a unified diff. (checked by: existing `tests/cli.rs::diff_prints_removed_and_added_nodes`, `tests/cli.rs::diff_of_same_responses_is_empty` and `tests/cli.rs::diff_prints_changed_response` still passing)
+- [ ] AC8 — Live runs from the CLI and from the TUI write identical version, component and upstream fields for the same node and inputs. (checked by: `tests/per_node_hashing.rs::cli_and_tui_write_same_components`)
 
 ## Constraints from CLAUDE.md
 
 - Same inputs + same cache → same outputs: lookups keep using the unchanged combined key (`src/replay/mod.rs:88-95`), so a replay returns exactly the responses it returns today.
 - Every LLM call goes through `ResponseCache`: unchanged; this item only adds fields to what `put` writes (`src/replay/mod.rs:107-113`).
-- Cache format: new fields must be optional when reading. `CacheEntry` is read with `serde_json::from_slice` and unparseable lines are skipped (`src/replay/mod.rs:92`), so a reader that *required* the new fields would silently turn every line of `ci/baseline.jsonl` into a miss. Old lines must parse, and the baseline must not need re-recording (a person re-records it; Claude may not edit `ci/`).
+- Cache format: new fields must be optional when reading. `CacheEntry` is read with `serde_json::from_slice` and unparseable lines are skipped (`src/replay/mod.rs:92`), so a reader that *required* the new fields would silently turn every line of `ci/baseline.jsonl` into a miss. Old lines are read as version 0 (Decision 01.2), and the baseline needs no re-recording (a person re-records it; Claude may not edit `ci/`).
 - No `.unwrap()`/`.expect()` outside tests; errors in library code via `thiserror`.
 
 ## Risks and catches
 
-- The key is computed in two places: `CachedExecutor::execute` (`src/replay/mod.rs:170-177`) and the TUI's `RecordingExecutor` (`src/ui/runner.rs:139-146`). Both must write the same component fields, or CLI and TUI runs will diff as changed. AC7 covers this.
-- A cache file may hold several entries for one node ID with different keys: the file is append-only and "last line wins" per key (`src/replay/mod.rs:31-34`), the TUI appends every run to the same file (`src/ui/runner.rs:121-125`), and the planner always uses node ID `planner` (`src/planner.rs:52`). Pairing by node ID alone is ambiguous in such files; see Open questions.
+- The key is computed in two places: `CachedExecutor::execute` (`src/replay/mod.rs:170-177`) and the TUI's `RecordingExecutor` (`src/ui/runner.rs:139-146`). Both must write the same fields, or CLI and TUI runs will diff as changed. AC8 covers this.
+- "Last entry wins" by node ID is not the same rule `ResponseCache` applies: the cache's "last line wins" is per *key* (`src/replay/mod.rs:31-34`). In files with several entries per node ID (the TUI appends every run to one file, `src/ui/runner.rs:121-125`; and, once item 04 lands, a plan cache holds one entry per attempt, all with node ID `planner`, `src/planner.rs:52`), `--diff` compares only the last run of each node, while a replay may still serve an earlier entry whose key matches. The diff output for such files describes the last run, not every entry.
+- `--diff` today loads no pipeline, only two cache files (`src/main.rs:225-231`). The upstream reason in AC4 therefore needs either upstream information recorded in each line or a pipeline given to `--diff`; which one is for the How. Without one of them, AC4 cannot be met.
 - `--diff` reads its own copy of the line format (`src/main.rs:225-231`), separate from `CacheEntry`; the two must stay in step.
-- Hashing the input for a root node: the key's `input` for a node without inputs is a fixed prompt (`src/nodes/llm.rs:180-182`), and the document is hashed separately (`src/replay/mod.rs:77-80`). The component list should keep that split so a document change is named as such.
-- There is no format version field today (`src/replay/mod.rs:24-29`). Adding one is the moment to define how future versions are detected.
+- Hashing the input for a root node: the key's `input` for a node without inputs is a fixed prompt (`src/nodes/llm.rs:180-182`), and the document is hashed separately (`src/replay/mod.rs:77-80`). The component list keeps that split so a document change is named as such.
+- Items 03 and 07 also add optional fields to cache lines. They should use the version field defined here rather than each inventing a format marker.
+
+## Decisions
+
+Recorded from the person's answers on 2026-12-18.
+
+- **01.1 Pairing:** pair entries by node ID; if a node ID appears more than once, the last entry wins, the same rule `ResponseCache` uses. (Note: `ResponseCache`'s last-wins rule is per key, not per node ID; see Risks.) Old-format lines (no version field) do not cause an error: they fall back to matching by key, as today, and the diff prints one note saying which file is old-format.
+- **01.2 Format version:** add a format-version field now, starting at 1; lines without it are version 0.
+- **01.3 Components:** only the five cache-key components (node ID, input, model, preamble, `max_tokens`) plus the document hash. Not `timeout_ms` or `tools`.
+- **01.4 Output:** no JSON output mode now; listed as a non-goal.
+- **01.5 Upstream reason:** "changed because an upstream node changed" is its own reason, separate from a change to the node itself.
 
 ## Open questions
 
-1. How should `--diff` pair entries (a) when a file has several entries with the same node ID (TUI files, planner files, a cache reused across `--input` documents), and (b) when one or both sides are old-format lines without component hashes? Options: last entry per node ID; refuse with an error; fall back to key matching (today's behaviour). If "refuse" is chosen for old-format lines, AC2 and AC6 change to: `--diff` exits 2 with an error naming the old-format file. Note the cost: refusing would block the reviewer case in Why (comparing a re-recorded baseline with the old one).
-2. Should a format version field be added to every new line now, and what value do lines without it have (implicitly version 1)?
-3. Which components should be reported: exactly the five in the key (input, model, preamble, `max_tokens`, document), or also fields that are not in the key today such as `timeout_ms` and `tools` (`src/config/mod.rs:43-45`, `src/config/mod.rs:61-68`)?
-4. Should `--diff` output stay human text, or gain a machine-readable mode (e.g. JSON) for CI?
-5. Is "input changed because an upstream node changed" worth reporting as a distinct reason from "input changed" (it requires knowing the DAG, which `--diff` does not load today)?
+1. A file can mix version 0 and version 1 lines (an old cache that a newer binary appended to, e.g. a TUI file). AC6 applies the old-format fallback per node: only nodes whose paired entry is version 0 fall back to key matching. Is per node right, or should one version 0 line put the whole file into the fallback? AC6 covers only whole-file cases until this is answered.
+2. Decision 01.3 lists node ID among the components. Each line already stores the node ID in plain text, and paired entries always share it, so a node-ID hash could never report a change. Should each line still carry one (six hashes), or is the plain-text node ID enough (five)?
 
 ## How
 

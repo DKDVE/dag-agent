@@ -1,11 +1,11 @@
 # 07 — WASM sandbox for tools
 
 **Status:** In review
-**Backlog item:** 07 · **Depends on:** none
+**Backlog item:** 07 · **Depends on:** 01 (format-version field for cache lines)
 
 ## What
 
-A pipeline node can declare tools that the model may call, each implemented as a WebAssembly module. dag-agent runs each tool call in a sandbox that never has network access and, by default, has no file system, clock or randomness (whether any file access may be granted is Open question 5), with limits on CPU work and memory. The node's response is cached as today, so a replay gives the same output without running any tool or model. The feature is behind a Cargo feature that is off by default, so the standard binary stays as small as it is.
+A pipeline node can declare tools that the model may call, each implemented as a WebAssembly component that exports one function, `run(input: string) -> result<string, string>`. dag-agent runs each tool call in a wasmtime sandbox that never has network access, clock or randomness, and has no file access unless the pipeline grants a tool read-only access to folders it lists. Each call is limited to 64 MiB of memory, 2 s of wall-clock time and a fuel budget, and a tool may override these limits in the pipeline TOML. Every tool call and result is recorded in the cache file next to the node's response, so a replay gives the same output without running any tool or model. The feature is the Cargo feature `wasm-tools`, off by default, so the standard binary stays as small as it is.
 
 ## Why
 
@@ -20,61 +20,75 @@ A pipeline node can declare tools that the model may call, each implemented as a
 
 | Goal | Effect (+ / 0 / −) | Reason |
 |---|---|---|
-| Faster | 0 | Default build unchanged. With the feature, a tool call adds sandbox start-up time, measured in AC7; replays run no tools. |
-| Reliable | + | Tools run with bounded fuel, memory and time; failures surface as node errors. Tool results are replayable. |
-| Lightweight | − (contained) | A WebAssembly runtime is large. **Containment:** it lives behind a Cargo feature that is off by default; the default build has no WASM runtime in its dependency tree and the same binary size within 1 % (AC1, AC2). |
+| Faster | 0 | Default build unchanged. With the feature, a tool call adds sandbox overhead: under 5 ms once warm and under 50 ms for the first (cold) call (AC7); replays run no tools. |
+| Reliable | + | Tools run with bounded fuel, memory (64 MiB) and time (2 s) per call; failures surface as node errors. Every tool call is recorded and replayable. |
+| Lightweight | − (contained) | wasmtime is large. **Containment:** it lives behind the `wasm-tools` Cargo feature, off by default; the default build has no WASM runtime in its dependency tree and the same binary size within 1 % (AC1, AC2). Cache lines of tool-using nodes grow by the recorded calls; lines of other nodes do not. |
 
 ## Why Rust helps here
 
-Specific: the main WebAssembly runtimes (e.g. wasmtime) are written in Rust and embed in-process as a library, with fuel metering and memory limits per call and no separate runtime process. Python can also embed wasmtime through bindings, so the difference is an in-process sandbox with no FFI layer and no interpreter in the single binary, not capability. Nothing here makes the LLM call itself faster.
+Specific: wasmtime is written in Rust and embeds in-process as a library, with fuel metering and memory limits per call and no separate runtime process. Python can also embed wasmtime through bindings, so the difference is an in-process sandbox with no FFI layer and no interpreter in the single binary, not capability. Nothing here makes the LLM call itself faster.
 
 ## Non-goals
 
 - Native (non-WASM) tools, shell commands or HTTP tools.
-- Granting network access to tools.
+- Granting network access, write access or clock and randomness to tools.
 - A tool registry or package manager for WASM modules.
 - Letting the planner generate pipelines with tools.
+- A smaller interpreter as an alternative runtime (Decision 07.1).
+- A core-module ABI; only the WIT interface of Decision 07.2.
 
 ## Acceptance criteria
 
-- [ ] AC1 — The default build contains no WebAssembly runtime: `cargo tree -e normal` with default features lists no `wasmtime` (or chosen runtime) crate. (checked by: `cargo tree -e normal | grep -c wasmtime` prints `0`)
+- [ ] AC1 — The default build contains no WebAssembly runtime. (checked by: `cargo tree -e normal | grep -c wasmtime` prints `0`; `cargo tree -e normal --features wasm-tools | grep -c wasmtime` prints at least `1`)
 - [ ] AC2 — The default release binary's size changes by less than 1 % compared with the commit before this item. (checked by: `stat -c %s target/release/dag-agent` on both commits)
-- [ ] AC3 — With the feature enabled, a node with one tool (a WASM module that adds two integers) completes a run against a mock model that calls the tool once; the final output contains the tool's result. (checked by: `cargo test --features <feature> --test wasm_tools tool_call_round_trip`, which must report 1 passed)
-- [ ] AC4 — A tool module that loops forever is stopped by its fuel limit, and one that grows memory past its limit is stopped by the memory limit; the node fails with a `NodeError` naming the tool and the limit, within the node's time budget. (checked by: `tests/wasm_tools.rs::runaway_tool_is_stopped`, `tests/wasm_tools.rs::memory_limit_is_enforced`)
-- [ ] AC5 — A tool module that tries to open a file, read the clock, get random bytes or open a socket gets an error, not access. (checked by: `tests/wasm_tools.rs::sandbox_denies_host_access`)
-- [ ] AC6 — Replaying a run that used tools, with the mock model stopped and the tool module file left in place (it may be needed to compute the key, Open question 7), prints the same output byte for byte, makes 0 model requests and 0 tool calls (counted by an instrumented host). (checked by: `tests/wasm_tools.rs::tool_run_replays_offline`)
-- [ ] AC7 — The overhead of one sandboxed call of the add-two-integers module (instantiate + call + return) has a median at or below the threshold answered by Open question 8. (checked by: `cargo bench --features <feature> --bench wasm_tool_call`, criterion median compared with that threshold)
-- [ ] AC8 — Changing a tool's module (as identified by the source chosen in Open question 7) or its declaration changes the node's cache key; nodes without tools keep their current keys, and `ci/baseline.jsonl` still replays to `ci/expected.txt`. (checked by: `tests/wasm_tools.rs::tool_change_changes_key`; `src/replay/mod.rs::tests::key_is_sha256_of_all_fields` unchanged; the CI replay, `cargo run --release -- --config pipeline.toml --replay --cache ci/baseline.jsonl > actual.txt && diff ci/expected.txt actual.txt`, exit code 0 (`.github/workflows/dag-agent.yml:15-16`))
-- [ ] AC9 — More tool calls than `budget.max_tool_calls` fail the node with `NodeError::BudgetExhausted`. (checked by: `tests/wasm_tools.rs::tool_call_limit_is_enforced`)
+- [ ] AC3 — With `wasm-tools` enabled, a node with one tool (a component implementing `run` that adds two integers given as text) completes a run against a mock model that calls the tool once; the final output contains the tool's result. A component whose `run` returns `err(…)` gives the model that error text as the tool result. (checked by: `cargo test --features wasm-tools --test wasm_tools -- tool_call_round_trip tool_error_is_returned_to_model`, 2 passed)
+- [ ] AC4 — Limits, with defaults: a tool that loops forever is stopped by its fuel limit; one that grows memory past 64 MiB is stopped by the memory limit; one that sleeps in a host-call-free busy loop with fuel set very high is stopped at 2 s wall-clock time (± 200 ms). Each time the node fails with a `NodeError` naming the tool and the limit. A tool whose TOML sets a memory limit of 128 MiB may grow to 100 MiB without being stopped. (checked by: `tests/wasm_tools.rs::runaway_tool_is_stopped`, `tests/wasm_tools.rs::memory_limit_is_enforced`, `tests/wasm_tools.rs::wall_clock_limit_is_enforced`, `tests/wasm_tools.rs::limits_can_be_overridden_per_tool`)
+- [ ] AC5 — Host access: by default, a tool that tries to open a file, read the clock, get random bytes or open a socket gets an error, not access. When the TOML grants a tool read-only access to folder `F`, the tool can read a file inside `F`, cannot read a file outside `F` (including through `..` or a symlink pointing out of `F`), and cannot create, write or delete anything inside `F`. (checked by: `tests/wasm_tools.rs::sandbox_denies_host_access`, `tests/wasm_tools.rs::granted_folder_is_read_only`, `tests/wasm_tools.rs::granted_folder_does_not_leak`)
+- [ ] AC6 — Recording: the cache line of a tool-using node records each tool call in order, with the tool's name, its input and its result (ok or err). (checked by: `tests/wasm_tools.rs::tool_calls_are_recorded`)
+- [ ] AC7 — Overhead per call of the add-two-integers component (instantiate + call + return, excluding its own work): median under 5 ms once warm, and under 50 ms for the first call in a process (cold instantiation). (checked by: `cargo bench --features wasm-tools --bench wasm_tool_call`, two criterion benchmarks, `warm` and `cold`, medians compared with 5 ms and 50 ms; the `cold` case starts a fresh engine per iteration)
+- [ ] AC8 — Replay: replaying a run that used tools, with the mock model stopped and the `.wasm` file left in place (its hash is part of the key, Decision 07.7), prints the same output byte for byte, makes 0 model requests and 0 tool calls (counted by an instrumented host). (checked by: `tests/wasm_tools.rs::tool_run_replays_offline`)
+- [ ] AC9 — Key: the SHA-256 of a tool's `.wasm` file, computed when the pipeline loads, is part of its node's cache key, together with the tool's declaration (name, description, limits and granted folders). Changing one byte of the `.wasm` file or any of those declaration fields changes the key; nodes without tools keep their current keys, and `ci/baseline.jsonl` still replays to `ci/expected.txt`. A missing `.wasm` file fails at load time, naming the file. (checked by: `tests/wasm_tools.rs::tool_change_changes_key`, `tests/wasm_tools.rs::missing_module_fails_at_load`; `src/replay/mod.rs::tests::key_is_sha256_of_all_fields` unchanged; the CI replay, `cargo run --release -- --config pipeline.toml --replay --cache ci/baseline.jsonl > actual.txt && diff ci/expected.txt actual.txt`, exit code 0 (`.github/workflows/dag-agent.yml:15-16`))
+- [ ] AC10 — More tool calls than `budget.max_tool_calls` fail the node with `NodeError::BudgetExhausted`. (checked by: `tests/wasm_tools.rs::tool_call_limit_is_enforced`)
+- [ ] AC11 — A pipeline that declares a tool, run on a build without `wasm-tools`, fails with an error naming the tool and the `wasm-tools` feature. (checked by: `cargo test --test wasm_tools -- tools_need_the_feature`, without `--features`; the test is compiled only when `wasm-tools` is off)
 
 ## Constraints from CLAUDE.md
 
 - Every LLM call goes through `ResponseCache`: a tool-using node is still one executor call wrapped by `CachedExecutor` (`src/replay/mod.rs:178-183`). On a hit nothing runs: neither the model nor any tool.
-- Same inputs + same cache → same outputs: the key must cover what the tool can affect (module hash and declaration), or a changed tool replays a stale answer (AC8). Without WASI clock, random and file access, a tool is a deterministic function of its arguments, given the same module and the same fuel.
-- Cache format: any new fields are optional on read so `ci/baseline.jsonl` keeps replaying; keys of tool-less nodes stay byte-identical.
+- Same inputs + same cache → same outputs: the key covers the module hash and the declaration (AC9), so a changed tool does not replay a stale answer. Without clock, randomness or network, a tool is a deterministic function of its input, its module and the files it is granted.
+- Cache format: the recorded tool calls are an optional field on read (using item 01's format-version field), so `ci/baseline.jsonl` keeps replaying; keys of tool-less nodes stay byte-identical.
 - "Do NOT add `unsafe`" / "No `unsafe` without a `// SAFETY:` comment": the embedding must not need `unsafe` in dag-agent's own code.
 - `tokio::spawn` closures stay `Send`; WASM execution is CPU-bound and must not block the async runtime's worker threads.
 - Lightweight goal: met only through the off-by-default feature (AC1, AC2).
 
 ## Risks and catches
 
-- One cache entry stores only the node's final response (`src/replay/mod.rs:24-29`). Recording individual tool calls and results is needed for `--diff` and debugging, not for replay; whether to record them is Open question 3.
-- Tool calls happen inside rig's agent loop (`src/nodes/llm.rs:82-92`); the sandbox has to plug in as rig tools, and the turn limit is already derived from `max_tool_calls` (`src/nodes/llm.rs:77-79`). Two limits on the same thing must agree.
-- The TUI computes cache keys separately (`src/ui/runner.rs:139-146`); AC8 must hold there too.
-- `ToolSpec` uses `deny_unknown_fields` (`src/config/mod.rs:50`); adding fields such as a module path is a config format change that older binaries reject.
-- Compiling a WASM module on every call is slow; caching compiled modules adds state that must not affect outputs.
-- The planner's prompt forbids tools (`src/planner.rs:28`) and `Planner::validate` does not check them (`src/planner.rs:101-113`); a hand-written TOML with tools on a build without the feature must fail with a clear error, as it does today (`src/nodes/llm.rs:66-71`).
+- Granted folders are not hashed: the key covers which folders are granted, not their contents. If a file in a granted folder changes, the key does not, and a `--replay` returns the response computed from the old contents. See Open question 2.
+- The 2 s wall-clock limit depends on machine speed: a tool near the limit may finish on one machine and be stopped on another. Live outputs may therefore differ between machines; replays do not, since they run no tools.
+- Hashing at load time (Decision 07.7) means `--validate` and `--replay` also need every `.wasm` file present and readable, even though a replay runs no tool.
+- Tool calls happen inside rig's agent loop (`src/nodes/llm.rs:82-92`); the sandbox has to plug in as rig tools, and the turn limit is already derived from `max_tool_calls` (`src/nodes/llm.rs:77-79`). Two limits on the same thing must agree (AC10).
+- The TUI computes cache keys separately (`src/ui/runner.rs:139-146`); AC9 must hold there too.
+- `ToolSpec` uses `deny_unknown_fields` (`src/config/mod.rs:50`); adding a module path, limits and granted folders is a config format change that older binaries reject.
+- Compiling a component on every call is slow; caching compiled components adds state that must not affect outputs. AC7's cold case bounds the first call.
+- The fuel default is not set yet: Decision 07.4 leaves it to the plan, which must calibrate it on the reference machine and state the number before AC4 can be checked against it.
+- The planner's prompt forbids tools (`src/planner.rs:28`) and `Planner::validate` does not check them (`src/planner.rs:101-113`); a hand-written TOML with tools on a build without the feature must fail with an error that names the `wasm-tools` feature (AC11); today's error (`src/nodes/llm.rs:66-71`) is raised when the node runs and does not name a feature.
+
+## Decisions
+
+Recorded from the person's answers on 2026-12-18.
+
+- **07.1 Runtime:** wasmtime, behind the Cargo feature.
+- **07.2 Interface:** a WIT interface with one function: `run(input: string) -> result<string, string>`.
+- **07.3 Recording:** every tool call is recorded in the cache file; replay needs it for determinism.
+- **07.4 Limits:** defaults per call: 64 MiB memory, 2 s wall-clock time, and a fuel limit calibrated in the plan. Each tool can override them in the pipeline TOML.
+- **07.5 File access:** none by default. A tool may be given read-only access to folders listed explicitly in the TOML. Never write access.
+- **07.6 Feature name:** `wasm-tools`, off by default.
+- **07.7 Module identity:** the SHA-256 of the `.wasm` file, computed when the pipeline loads. Not a hash declared in the TOML.
+- **07.8 Overhead:** per tool call, excluding the tool's own work: under 5 ms once warm, under 50 ms for the first call (cold instantiation).
 
 ## Open questions
 
-1. Which runtime: wasmtime, or a smaller interpreter (slower, lighter)? This decides the size of the feature build.
-2. Which interface do tool modules implement (WASI preview 2 component with a defined WIT interface, or a plain core-module ABI)?
-3. Should individual tool calls and results be recorded in the cache file, beyond the final response?
-4. Default fuel, memory and per-call time limits, and are they set per tool, per node `budget`, or globally?
-5. May a pipeline grant a tool read access to a specific directory (e.g. for the `--input` document), or is everything denied?
-6. What is the feature called, and does the published crate (item 06) document it?
-7. What identifies a tool's module in the cache key: a hash of the module file's bytes read at run time (the file must then exist during a replay), or a `sha256` declared in the TOML and checked against the file when the tool runs (a config-format change)?
-8. What is the acceptable median overhead of one sandboxed tool call, in milliseconds, for AC7?
+1. Does the published crate (item 06) document the `wasm-tools` feature? Decision 07.6 names the feature but does not answer this half of the question.
+2. Should the contents of granted folders be part of the cache key (a hash of every file read, or of the whole folder at load time), so a changed file gives a new key? Without it, see the first risk above.
 
 ## How
 

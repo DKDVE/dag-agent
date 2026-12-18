@@ -1,11 +1,11 @@
 # 00 — Evidence for "why Rust" (benchmarks)
 
 **Status:** In review
-**Backlog item:** 00 · **Depends on:** none
+**Backlog item:** 00 · **Depends on:** none for the benchmarks; 05 for the README numbers (Decision 00.5)
 
 ## What
 
-Anyone can run one documented command and get reproducible numbers that compare dag-agent with an equal-work Python implementation: cold start, replay time, peak memory and installed size. The README shows those numbers, the machine they were measured on, and where Rust does not help (live LLM calls).
+Anyone can run one documented command and get reproducible numbers that compare dag-agent with two Python implementations: a standard-library-only one that does equal work, and an idiomatic one using `openai` and `langgraph`, as a Python user would ship it. The numbers cover cold start, replay time, peak memory and installed size. CI publishes them on every run as a report, and the README shows them with the machine they were measured on and a note on where Rust does not help (live LLM calls).
 
 ## Why
 
@@ -18,8 +18,8 @@ Anyone can run one documented command and get reproducible numbers that compare 
 | Goal | Effect (+ / 0 / −) | Reason |
 |---|---|---|
 | Faster | 0 | Measures speed; changes no runtime code path. Gives later features a regression baseline. |
-| Reliable | + | Regressions in start-up, replay time or memory become visible as numbers. |
-| Lightweight | 0 | Benchmarks and the Python baseline are dev-only; nothing is added to the shipped binary or `[dependencies]` (`Cargo.toml:7-23`). |
+| Reliable | + | Regressions in start-up, replay time, memory or size become visible as numbers in every CI run's job summary (AC6). |
+| Lightweight | 0 | Benchmarks and both Python baselines are dev-only: nothing is added to the shipped binary or `[dependencies]` (`Cargo.toml:7-23`), and `bench/python/` is excluded from the published crate (AC7). The extra CI job costs CI time, not user weight. |
 
 ## Why Rust helps here
 
@@ -27,7 +27,7 @@ Specific, measurable claims this item must confirm or refute, all on work that d
 
 - Cold start: a compiled binary has no interpreter start-up or module import cost. Measured as wall time of `--validate` and of a `--replay` run.
 - Peak memory: no interpreter or imported library graph resident. Measured as peak RSS.
-- Installed size: one binary versus a virtual environment. Measured in bytes on disk.
+- Installed size: one stripped binary versus a virtual environment. Measured in bytes on disk.
 
 Where Rust does **not** help: a live run is dominated by network-bound LLM latency, which Rust does not change. The spec requires the README to say so next to the numbers.
 
@@ -35,17 +35,18 @@ Where Rust does **not** help: a live run is dominated by network-bound LLM laten
 
 - Benchmarking live LLM calls or comparing providers.
 - Optimising dag-agent; this item only measures it.
-- Comparing against every Python agent framework; one equal-work baseline is enough.
-- Running benchmarks in CI as a pass/fail gate (see Open questions).
+- Comparing against every Python agent framework; the two baselines in Decision 00.1 are enough.
+- Failing CI on benchmark numbers (Decision 00.4).
 
 ## Acceptance criteria
 
-- [ ] AC1 — `cargo bench` runs at least three criterion benchmarks offline (no network, no API key set): topological sort, cache key computation, and a full replay of the 3-node `pipeline.toml` from `ci/baseline.jsonl`. Exit code 0. (checked by: `env -u FREELLMAPI_API_KEY cargo bench --no-run && env -u FREELLMAPI_API_KEY cargo bench`)
-- [ ] AC2 — An equal-work Python baseline exists: it reads the same `pipeline.toml`, the same JSONL cache, computes the same SHA-256 cache keys and prints the same final output. It has two modes, each byte-identical on stdout to dag-agent: replay, matching `dag-agent --config pipeline.toml --replay --cache ci/baseline.jsonl`; and validate, matching `dag-agent --config pipeline.toml --validate` (the layer listing written by `write_plan`, `src/main.rs:213-223`). (checked by: a comparison script that runs both implementations in both modes and `diff`s stdout; exit code 0)
-- [ ] AC3 — One command produces a results table with, for both implementations: median wall time over ≥ 20 runs for cold `--validate` and for `--replay`; peak RSS in bytes; installed size in bytes (release binary vs. virtual environment with only the baseline's dependencies). It also records CPU model, core count, OS, `rustc --version` and Python version. (checked by: running the comparison script and checking the table has all 4 metrics × 2 implementations plus the environment block)
-- [ ] AC4 — Two consecutive runs of the comparison script on the same machine give medians within 10 % of each other for every timing metric. (checked by: running the script twice and comparing the two tables)
-- [ ] AC5 — The README contains the results table, the command that produced it, the machine description, and a sentence stating that live LLM latency is network-bound and not improved by Rust. (checked by: `grep` in `README.md` for the command and for the network-bound sentence)
-- [ ] AC6 — `[dependencies]` in `Cargo.toml` is unchanged; only `[dev-dependencies]` and `[[bench]]` sections may change. `ci/baseline.jsonl` and `ci/expected.txt` are unchanged. (checked by: `git diff master -- Cargo.toml` touches no line between `[dependencies]` and the next section header; `git diff --exit-code master -- ci/` exits 0)
+- [ ] AC1 — `cargo bench` runs at least three criterion benchmarks offline (no network, no API key set): topological sort, cache key computation, and a full replay of the 3-node `pipeline.toml` from `ci/baseline.jsonl`. Exit code 0. (checked by: `env -u FREELLMAPI_API_KEY -u DAG_AGENT_API_KEY cargo bench`, exit code 0)
+- [ ] AC2 — Two Python baselines exist under `bench/python/`: `minimal` (standard library only; `python3 -I -S` can run it) and `idiomatic` (uses `openai` and `langgraph`). Each reads the same `pipeline.toml` and JSONL cache, computes the same SHA-256 cache keys, and has two modes, each byte-identical on stdout to dag-agent: replay, matching `dag-agent --config pipeline.toml --replay --cache ci/baseline.jsonl`; and validate, matching `dag-agent --config pipeline.toml --validate` (the layer listing written by `write_plan`, `src/main.rs:213-223`). (checked by: the comparison script runs all three implementations in both modes and `diff`s stdout; exit code 0)
+- [ ] AC3 — One command produces a results table with, for each of the three implementations (dag-agent, minimal, idiomatic), reported separately: median wall time over ≥ 20 runs for cold `--validate` and for `--replay`; peak RSS in bytes; installed size in bytes, as two separate figures for the Python baselines: (a) the baseline's own files plus a virtual environment created with `python3 -m venv --without-pip` holding only that baseline's dependencies, measured with `du -sb --dereference` (for `minimal` this is its own files and an empty venv); (b) the Python interpreter installation it runs on, measured the same way and reported on its own row. For dag-agent: the *stripped* release binary, by `stat -c %s`. It also records CPU model, core count, total memory, OS, `rustc --version` and Python version. (checked by: running the comparison script and checking the table has one column per implementation (3), rows for `--validate` median, `--replay` median, peak RSS and installed size, a separate row for the Python interpreter installation, and the environment block)
+- [ ] AC4 — Two consecutive runs of the comparison script in the same CI job (same runner VM) give medians within 10 % of each other for every timing metric. This checks the script's method, not a performance threshold. (checked by: a CI step that runs the script twice and compares the two tables; this step's result is reported, and per Decision 00.4 does not fail the job)
+- [ ] AC5 — Before item 05 is `Done`, this spec's "Pre-05 baseline" section holds one results table from the reference machine (Decision 00.3). After item 05 is `Done`, the README contains a results table from the reference machine, the command that produced it, the CPU and memory of the runner, and a sentence stating that live LLM latency is network-bound and not improved by Rust. (checked by: `grep` in this spec for the table before 05; `grep` in `README.md` for the command and for the network-bound sentence after 05)
+- [ ] AC6 — The CI workflow runs the comparison script on `ubuntu-latest` and writes the results table to the job summary (`$GITHUB_STEP_SUMMARY`). The job's exit status does not depend on any number in the table. (checked by: the job summary of a CI run shows the table; the benchmark step in `.github/workflows/` compares no number with a threshold and its exit code is that of the comparison script's AC2 output check only)
+- [ ] AC7 — `[dependencies]` in `Cargo.toml` is unchanged; only `[dev-dependencies]`, `[[bench]]` and the package's `exclude` list may change, and `cargo package --list` contains no file under `bench/`. `ci/baseline.jsonl` and `ci/expected.txt` are unchanged. (checked by: `git diff master -- Cargo.toml` touches no line between `[dependencies]` and the next section header; `cargo package --list | grep -c '^bench/'` prints `0`; `git diff --exit-code master -- ci/` exits 0)
 
 ## Constraints from CLAUDE.md
 
@@ -58,18 +59,25 @@ Where Rust does **not** help: a live run is dominated by network-bound LLM laten
 
 - `ci/baseline.jsonl` holds 3 placeholder lines (checked with `wc -l` and `head` on 2026-12-18). Replay time on 3 tiny responses mostly measures start-up, not cache throughput. A larger synthetic cache may be needed for the cache-lookup benchmark.
 - `ResponseCache::get` re-reads and scans the whole file on every lookup (`src/replay/mod.rs:89-93`), so replay time grows with cache size. The benchmark will expose this; fixing it is out of scope.
-- The Python baseline must reproduce `ResponseCache::key` exactly (`src/replay/mod.rs:59-82`) and the input formatting of `format_inputs` (`src/nodes/llm.rs:176-194`), or AC2 fails for reasons unrelated to speed.
-- A Python baseline that imports `openai` or `langgraph` is not equal work for a replay: it pays import costs it would not need. Whether to include such imports changes the result, so it is an open question.
-- Numbers from shared CI runners are noisy; AC4 is defined on one machine.
+- Both Python baselines must reproduce `ResponseCache::key` exactly (`src/replay/mod.rs:59-82`) and the input formatting of `format_inputs` (`src/nodes/llm.rs:176-194`), or AC2 fails for reasons unrelated to speed.
+- The idiomatic baseline pays import costs a replay does not need. That is intended (Decision 00.1): it answers "what would I ship instead?", and the table reports it separately from the equal-work `minimal` baseline so the two are not mixed up.
+- Shared GitHub runners are noisy and their hardware changes between runs. That is why CI only reports (Decision 00.4), why the CPU and memory are recorded with each table (Decision 00.3), and why AC4 compares two runs inside one job rather than across jobs.
+- Item 01 adds a format-version field to cache lines and item 02 renames the API key variable. Both Python baselines must still read `ci/baseline.jsonl` (old format) and must not need the key, so neither change should break them; AC2 detects it if one does.
 - `criterion = "0.5"` (`Cargo.toml:27`) is a major-version-0 pin and may need updating; item 05 covers version pinning.
+
+## Decisions
+
+Recorded from the person's answers on 2026-12-18.
+
+- **00.1 Python baseline:** both. A standard-library-only version is the equal-work comparison; an idiomatic `openai`/`langgraph` version shows what people ship. Their results are reported separately.
+- **00.2 Location:** this repo, under `bench/python/`, excluded from the published crate.
+- **00.3 Reference machine:** a GitHub Actions `ubuntu-latest` runner. Its CPU and memory are recorded with the results. The numbers are re-run at each release.
+- **00.4 CI:** CI reports the numbers as a job summary and never fails on them; shared runners are too noisy for a gate.
+- **00.5 Installed size and timing:** installed size is the stripped release binary. Numbers go into the README only after item 05 is done; before then they are recorded in this spec as a pre-05 baseline.
 
 ## Open questions
 
-1. Should the Python baseline be minimal (standard library only), or idiomatic (using `openai`/`langgraph`, as a real Python user would)? The first is fair on equal work; the second answers "what would I use instead?". Both?
-2. Where does the Python baseline live: in this repo (e.g. under `benches/`), or in a separate repo so the crate stays Rust-only?
-3. Which reference machine do the README numbers come from, and who re-runs them when they go stale?
-4. Should benchmarks run in CI, and if so as a report only or as a gate with a threshold?
-5. Is "installed size" the stripped release binary, or the size after `cargo install`? Item 05 may change the binary size, so should 00 publish numbers before or after 05?
+None.
 
 ## How
 
