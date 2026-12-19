@@ -558,9 +558,11 @@ async fn quota_429_is_not_retried() {
     .await;
     let result =
         execute(&executor(&mock.url, ProviderSpec::default()).with_jitter(Arc::new(Zero))).await;
-    assert!(
-        matches!(&result, Err(NodeError::ProviderError(m)) if m.contains("insufficient_quota")),
-        "{result:?}"
+    assert_eq!(
+        result,
+        Err(NodeError::ProviderError(
+            "default: 429 insufficient_quota (quota exhausted)".into()
+        ))
     );
     assert_eq!(mock.count(), 1);
 }

@@ -1,5 +1,6 @@
 //! Agent node implementations.
 
+mod failover;
 mod llm;
 mod mock;
 mod provider;
@@ -12,4 +13,4 @@ pub use provider::{
     EnvLookup, KeyLookup, Provider, ProviderSet, API_KEY_VAR, BASE_URL_VAR, DEFAULT_BASE_URL,
     LEGACY_API_KEY_VAR,
 };
-pub use retry::{FullJitter, Jitter, RetryEvent, RetryObserver};
+pub use retry::{FailoverEvent, FullJitter, Jitter, RetryEvent, RetryObserver};
