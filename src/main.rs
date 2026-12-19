@@ -5,6 +5,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use anyhow::{ensure, Context};
@@ -14,8 +15,8 @@ use clap::{Parser, Subcommand};
 use dag_agent::config::{Dag, NodeSpec};
 use dag_agent::engine::{self, NodeOutput};
 use dag_agent::nodes::{
-    KeyLookup, Provider, ProviderSet, RetryEvent, RetryObserver, RigNodeExecutor, API_KEY_VAR,
-    LEGACY_API_KEY_VAR,
+    FailoverEvent, KeyLookup, Provider, ProviderSet, RetryEvent, RetryObserver, RigNodeExecutor,
+    API_KEY_VAR, LEGACY_API_KEY_VAR,
 };
 use dag_agent::planner::Planner;
 use dag_agent::replay::{CachedExecutor, ResponseCache};
@@ -48,7 +49,7 @@ struct Cli {
         long,
         num_args = 2,
         value_names = ["FILE1", "FILE2"],
-        conflicts_with_all = ["config", "input", "validate", "ui", "replay", "verbose", "cache"]
+        conflicts_with_all = ["config", "input", "validate", "ui", "replay", "verbose", "cache", "strict"]
     )]
     diff: Option<Vec<PathBuf>>,
 
@@ -59,6 +60,10 @@ struct Cli {
     /// Use response cache (offline re-run)
     #[arg(long)]
     replay: bool,
+
+    /// Exit with 3 if any node was served by a fallback provider
+    #[arg(long, conflicts_with_all = ["validate", "ui"])]
+    strict: bool,
 
     /// Print each node's input/output to stderr
     #[arg(long)]
@@ -152,10 +157,12 @@ async fn main() -> anyhow::Result<ExitCode> {
         eprintln!("cache: {}", cache_path.display());
     }
 
-    let mut llm = RigNodeExecutor::with_providers(providers);
-    if cli.verbose {
-        llm = llm.with_retry_observer(Arc::new(StderrRetries));
-    }
+    let events = Arc::new(StderrEvents {
+        verbose: cli.verbose,
+        failovers: AtomicUsize::new(0),
+    });
+    let llm = RigNodeExecutor::with_providers(providers)
+        .with_retry_observer(Arc::clone(&events) as Arc<dyn RetryObserver>);
     // Live runs also go through the cache: that is what records the responses
     // a later `--replay` reads.
     let executor = CachedExecutor::new(Box::new(llm), ResponseCache::new(cache_path));
@@ -169,8 +176,24 @@ async fn main() -> anyhow::Result<ExitCode> {
     }
     write_final_outputs(&mut io::stdout().lock(), &dag.nodes, &outputs)
         .context("could not write to stdout")?;
+    // The run has gone to the end, so the cache holds every answer.
+    let failovers = events.failovers.load(Ordering::Relaxed);
+    if cli.strict && failovers > 0 {
+        let nodes = if failovers == 1 {
+            "1 node was".to_owned()
+        } else {
+            format!("{failovers} nodes were")
+        };
+        eprintln!("error: --strict: {nodes} served by a fallback provider");
+        return Ok(ExitCode::from(STRICT_EXIT_CODE));
+    }
     Ok(ExitCode::SUCCESS)
 }
+
+/// Exit code of a run that `--strict` fails because a fallback provider
+/// served a node; 1 is an error or `--diff` finding differences, 2 a usage
+/// error.
+const STRICT_EXIT_CODE: u8 = 3;
 
 /// Reads the source document passed with `--input`.
 fn read_document(path: &Path) -> anyhow::Result<String> {
@@ -248,11 +271,23 @@ fn default_cache_path(kind: &str) -> PathBuf {
     PathBuf::from(format!("runs/{kind}_{timestamp}.jsonl"))
 }
 
-/// Prints one line per retry to stderr, as it happens (`--verbose`).
-struct StderrRetries;
+/// Prints one line per retry to stderr as it happens, under `--verbose`,
+/// and one warning per node a fallback provider served, always.
+struct StderrEvents {
+    verbose: bool,
+    /// Nodes served by a fallback provider so far, for `--strict`.
+    failovers: AtomicUsize,
+}
 
-impl RetryObserver for StderrRetries {
+impl RetryObserver for StderrEvents {
     fn on_retry(&self, event: &RetryEvent) {
+        if self.verbose {
+            eprintln!("{event}");
+        }
+    }
+
+    fn on_failover(&self, event: &FailoverEvent) {
+        self.failovers.fetch_add(1, Ordering::Relaxed);
         eprintln!("{event}");
     }
 }

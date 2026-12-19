@@ -706,6 +706,36 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn served_by_is_shown() -> Result<(), UiError> {
+        use crate::engine::{NodeResponse, ServedBy};
+        let (_dir, mut app) = app()?;
+        app.mode = Mode::Running;
+        for (node_id, fallback) in [("researcher", true), ("writer", false)] {
+            app.apply(Progress::Started {
+                node_id: node_id.into(),
+                prompt: "prompt".into(),
+            });
+            app.apply(Progress::Finished {
+                node_id: node_id.into(),
+                result: Ok(NodeResponse::served(
+                    "answer",
+                    ServedBy::new(
+                        if fallback { "backup" } else { "default" },
+                        "openai:auto",
+                        fallback,
+                    ),
+                )),
+                duration: Duration::ZERO,
+            });
+        }
+        assert_eq!(app.nodes[0].served_by.as_deref(), Some("backup"));
+        assert_eq!(app.nodes[1].served_by, None);
+        let shown = screen(&mut app)?;
+        assert!(shown.contains("Served by: backup (fallback)"), "{shown}");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn retry_count_survives_late_events() -> Result<(), UiError> {
         let (sender, receiver) = mpsc::unbounded_channel();

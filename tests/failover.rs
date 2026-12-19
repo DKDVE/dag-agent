@@ -854,3 +854,79 @@ async fn budget_used_by_earlier_provider_is_timeout() {
         "timed out: time budget ran out before attempt 1 on provider `backup`; 1 attempt made: `primary` 1, `backup` 0"
     );
 }
+
+// AC2 — the warning and `--strict`
+
+/// Node `a` routed over `primary` (at `a`) then `backup` (at `b`).
+fn two_providers(a: &MockServer, b: &MockServer) -> String {
+    pipeline(
+        &format!(
+            "default_provider = \"primary\"\n{}{}",
+            table("primary", &a.url, ""),
+            table("backup", &b.url, "")
+        ),
+        "providers = [\"primary\", \"backup\"]",
+    )
+}
+
+fn warnings(output: &Output) -> Vec<String> {
+    stderr(output)
+        .lines()
+        .filter(|line| line.starts_with("warning: node"))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[tokio::test]
+async fn failover_warns_and_exits_zero() {
+    let a = MockServer::start(vec![Reply::status(503)]).await;
+    let b = MockServer::start(vec![Reply::ok("from backup")]).await;
+    let (output, _dir) = run_live(&two_providers(&a, &b), &[], &[]).await;
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        warnings(&output),
+        ["warning: node `a` was served by fallback provider `backup` after `primary` failed (3 attempts failed, last: HTTP 503)"]
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "from backup\n");
+}
+
+#[tokio::test]
+async fn strict_fails_on_failover() {
+    let a = MockServer::start(vec![Reply::status(503)]).await;
+    let b = MockServer::start(vec![Reply::ok("from backup")]).await;
+    let (output, _dir) = run_live(&two_providers(&a, &b), &["--strict"], &[]).await;
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    assert_eq!(warnings(&output).len(), 1);
+    assert!(stderr(&output).contains("error: --strict: 1 node was served by a fallback provider"));
+    // The outputs are still printed.
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "from backup\n");
+}
+
+#[tokio::test]
+async fn strict_is_silent_without_failover() {
+    for flags in [&[][..], &["--strict"][..]] {
+        let a = MockServer::start(vec![Reply::ok("from primary")]).await;
+        let b = MockServer::start(vec![Reply::ok("never")]).await;
+        let (output, _dir) = run_live(&two_providers(&a, &b), flags, &[]).await;
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{flags:?}: {}",
+            stderr(&output)
+        );
+        assert!(!stderr(&output).contains("warning:"), "{}", stderr(&output));
+        assert_eq!(b.count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn quota_exhausted_warns() {
+    let a = MockServer::start(vec![Reply::Status(429, vec![], QUOTA.into())]).await;
+    let b = MockServer::start(vec![Reply::ok("from backup")]).await;
+    let (output, _dir) = run_live(&two_providers(&a, &b), &[], &[]).await;
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        warnings(&output),
+        ["warning: node `a` was served by fallback provider `backup` after `primary` failed (429 insufficient_quota (quota exhausted))"]
+    );
+}

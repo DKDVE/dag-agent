@@ -181,7 +181,8 @@ fn draw_output(frame: &mut Frame, area: Rect, app: &mut App) {
 }
 
 /// Returns the selected node's system prompt, input and output, with its
-/// retry count above the output once it has been retried.
+/// retry count above the output once it has been retried, and the fallback
+/// provider that served it, if one did.
 fn node_text(spec: &NodeSpec, run: &NodeRun) -> Text<'static> {
     let heading = |text: &'static str| Line::from(text).style(Style::new().cyan().bold());
     let (output_heading, output) = match (run.status, &run.output) {
@@ -203,6 +204,10 @@ fn node_text(spec: &NodeSpec, run: &NodeRun) -> Text<'static> {
     }
     if run.retries > 0 {
         text.push_line(format!("Retries: {}", run.retries));
+        text.push_line("");
+    }
+    if let Some(provider) = &run.served_by {
+        text.push_line(format!("Served by: {provider} (fallback)"));
         text.push_line("");
     }
     text.push_line(heading(output_heading));
