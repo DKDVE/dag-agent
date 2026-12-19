@@ -155,6 +155,31 @@ fn backoff_bound(n: u32, base: Duration, max: Duration) -> Duration {
     base.saturating_mul(factor).min(max)
 }
 
+/// Text put in place of the API key.
+pub(crate) const REDACTED: &str = "<redacted>";
+
+/// Replaces every exact copy of `secret` in `text` with [`REDACTED`].
+///
+/// A provider's error body is relayed as is, and some echo the key they were
+/// sent. A masked or partial copy (`sk-ab…`) is not recognised.
+pub(crate) fn redact(text: &str, secret: &str) -> String {
+    if secret.is_empty() {
+        return text.to_owned();
+    }
+    text.replace(secret, REDACTED)
+}
+
+/// Returns `error` with [`redact`] applied to its message.
+pub(crate) fn redact_error(error: NodeError, secret: &str) -> NodeError {
+    match error {
+        NodeError::BudgetExhausted(m) => NodeError::BudgetExhausted(redact(&m, secret)),
+        NodeError::Timeout(m) => NodeError::Timeout(redact(&m, secret)),
+        NodeError::ProviderError(m) => NodeError::ProviderError(redact(&m, secret)),
+        NodeError::ValidationError(m) => NodeError::ValidationError(redact(&m, secret)),
+        NodeError::CycleDetected(m) => NodeError::CycleDetected(redact(&m, secret)),
+    }
+}
+
 /// Returns the wait before retry `n` without `Retry-After`: what `jitter`
 /// picks, cut to [`backoff_bound`].
 fn backoff_wait(n: u32, provider: &Provider, jitter: &dyn Jitter) -> Duration {
@@ -193,6 +218,8 @@ pub(crate) struct Retries<'a> {
     pub observer: Option<&'a dyn RetryObserver>,
     /// ID of the node, for the observer.
     pub node_id: &'a str,
+    /// The API key, removed from every retry reason the observer sees.
+    pub secret: &'a str,
 }
 
 /// Calls `attempt` until it succeeds, fails for good, runs out of attempts or
@@ -217,6 +244,7 @@ where
         jitter,
         observer,
         node_id,
+        secret,
     } = retries;
     let name = provider.name();
     let max_attempts = provider.max_attempts();
@@ -255,7 +283,7 @@ where
                 status,
                 reason,
                 retry_after,
-            } => (status, reason, retry_after),
+            } => (status, redact(&reason, secret), retry_after),
         };
         if n >= max_attempts {
             return Err(NodeError::ProviderError(format!(
@@ -481,6 +509,7 @@ mod tests {
                 jitter,
                 observer: Some(&events),
                 node_id: "n",
+                secret: "sk-SECRET",
             },
             || {
                 calls.fetch_add(1, Ordering::SeqCst);
@@ -551,6 +580,46 @@ mod tests {
         assert_eq!(result, Ok(()));
         assert_eq!(events[0].wait, Duration::from_millis(500));
         assert_eq!(start.elapsed(), Duration::from_millis(500));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn key_is_redacted_from_retry_reasons() {
+        let echoing = PromptError::Provider(ProviderError::from_transport_error(
+            HttpError::transient("refused for key sk-SECRET"),
+        ));
+        let (result, _, events) = run(
+            ProviderSpec::default(),
+            Duration::from_secs(60),
+            &Full,
+            vec![echoing],
+        )
+        .await;
+        assert_eq!(result, Ok(()));
+        assert!(
+            !events[0].reason.contains("sk-SECRET"),
+            "{}",
+            events[0].reason
+        );
+        assert!(events[0].reason.contains(REDACTED), "{}", events[0].reason);
+    }
+
+    #[test]
+    fn redaction_covers_every_variant() {
+        let all = [
+            NodeError::BudgetExhausted("a k1 b".into()),
+            NodeError::Timeout("k1".into()),
+            NodeError::ProviderError("Bearer k1, k1".into()),
+            NodeError::ValidationError("k1".into()),
+            NodeError::CycleDetected("k1".into()),
+        ];
+        for error in all {
+            let redacted = redact_error(error, "k1").to_string();
+            assert!(
+                !redacted.contains("k1") && redacted.contains(REDACTED),
+                "{redacted}"
+            );
+        }
+        assert_eq!(redact("text", ""), "text");
     }
 
     proptest! {

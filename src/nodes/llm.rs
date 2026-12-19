@@ -17,7 +17,7 @@ use crate::engine::{self, NodeError, NodeExecutor};
 use crate::state::RunContext;
 
 use super::provider::Provider;
-use super::retry::{call_with_retries, FullJitter, Jitter, Retries, RetryObserver};
+use super::retry::{call_with_retries, redact_error, FullJitter, Jitter, Retries, RetryObserver};
 
 /// User message for nodes without inputs, since providers require one.
 const NO_INPUTS_PROMPT: &str = "Complete the task described in your instructions.";
@@ -88,14 +88,13 @@ impl RigNodeExecutor {
         &self.provider
     }
 
-    /// Builds the client for the provider's endpoint, with its API key.
-    fn build_client(&self) -> Result<OpenAI, NodeError> {
-        let key = self.provider.api_key(&|name| std::env::var(name))?;
+    /// Builds the client for the provider's endpoint, with the API key `key`.
+    fn build_client(&self, key: &str) -> OpenAI {
         let config = OpenAIConfig::new(key).with_base_url(self.provider.base_url());
-        Ok(match &self.http {
+        match &self.http {
             Some(http) => config.connect(http.clone()),
             None => config.client(),
-        })
+        }
     }
 }
 
@@ -125,8 +124,9 @@ impl NodeExecutor for RigNodeExecutor {
     /// # Errors
     ///
     /// - [`NodeError::ProviderError`] if the provider is unsupported, the API
-    ///   key is missing, the request fails for good, retries run out, or a
-    ///   wait before a retry would end past the node's deadline.
+    ///   key is missing, the request fails for good, retries run out, or a wait before a retry
+    ///   would end past the node's deadline. Every exact copy of the API key
+    ///   in an error message is replaced with `<redacted>`.
     /// - [`NodeError::ValidationError`] if the model name is empty, an input is
     ///   missing, or the node declares tools, which have no implementation yet.
     /// - [`NodeError::BudgetExhausted`] if the reply is cut off at
@@ -147,7 +147,24 @@ impl NodeExecutor for RigNodeExecutor {
             )));
         }
         let prompt = user_message(spec, inputs, ctx)?;
-        let client = self.build_client()?;
+        let key = self.provider.api_key(&|name| std::env::var(name))?;
+        // Provider replies are relayed in error messages, and some echo the key.
+        self.call(spec, model, prompt, &key)
+            .await
+            .map_err(|error| redact_error(error, &key))
+    }
+}
+
+impl RigNodeExecutor {
+    /// Makes the node's LLM call with `key`, retrying as configured.
+    async fn call(
+        &self,
+        spec: &NodeSpec,
+        model: &str,
+        prompt: String,
+        key: &str,
+    ) -> Result<String, NodeError> {
+        let client = self.build_client(key);
 
         let budget = &spec.budget;
         // One model call per round of tool calls, plus one for the final answer.
@@ -170,6 +187,7 @@ impl NodeExecutor for RigNodeExecutor {
                 jitter: self.jitter.as_ref(),
                 observer: self.observer.as_deref(),
                 node_id: &spec.id,
+                secret: key,
             },
             || agent.prompt(prompt.as_str()).run(),
         )

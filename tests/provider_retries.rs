@@ -1188,3 +1188,37 @@ async fn only_success_is_cached() {
         .into();
     assert_eq!(entries, expected);
 }
+
+// Decision B4 — the API key never reaches output
+
+#[tokio::test]
+async fn api_key_is_redacted_from_output() {
+    const KEY: &str = "sk-SECRET-XYZ";
+    let echo = format!(r#"{{"error":{{"message":"Incorrect API key provided: Bearer {KEY}"}}}}"#);
+    let mock = MockServer::start(vec![
+        Reply::Status(503, vec![], echo.clone()),
+        Reply::Status(401, vec![], echo),
+    ])
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let output = run_pipeline(
+        dir.path(),
+        &provider_section(&mock.url, ""),
+        &["--verbose"],
+        &[("DAG_AGENT_API_KEY", KEY)],
+    )
+    .await;
+    let stderr = stderr(&output);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert_eq!(mock.count(), 2);
+    // The provider's body is still shown, without the key.
+    assert!(
+        stderr.contains("Incorrect API key provided: Bearer <redacted>"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("retry:"), "{stderr}");
+    assert!(!stderr.contains(KEY), "{stderr}");
+    assert!(!String::from_utf8_lossy(&output.stdout).contains(KEY));
+    let cache = std::fs::read_to_string(dir.path().join("run.jsonl")).unwrap_or_default();
+    assert!(!cache.contains(KEY), "{cache}");
+}

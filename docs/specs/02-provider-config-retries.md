@@ -286,6 +286,12 @@ Recorded from the person's answers.
 - **P2 `[provider]` in generated pipelines:** `plan` refuses it (`Planner::validate`, `ConfigError::GeneratedProvider`), and the error tells the user to add the `[provider]` section to the saved file by hand.
 - **P3 Exhausted quota is permanent:** a 429 whose body has `error.code == "insufficient_quota"` is not retried; the node fails at once with `NodeError::ProviderError` naming the code. Every other 429 is retried as AC3 says. rig 0.47.2 keeps the body (see "What was checked"). Tests: `quota_429_is_not_retried`, `other_429_is_retried`. **Item 03** will treat this error as the end of that provider's turn and fail over to the next provider immediately, like an over-budget `Retry-After` (Decision 02.12).
 
+### Decisions on the build (2026-12-19)
+
+Recorded from the person's answers.
+
+- **B4 The API key is redacted from provider error messages:** rig copies provider error bodies verbatim, so the key could reach logs. The executor replaces every exact copy of the key with `<redacted>`, whatever its length, in the `NodeError` it returns (`redact_error`), so stderr, the TUI and library callers get the redacted text; `--verbose` retry lines are written before that error exists, so the retry loop passes each reason through the same `redact` first. A masked or partial copy (`sk-ab…`) is not recognised. Tests: `tests/provider_retries.rs::api_key_is_redacted_from_output` (stdout, stderr with `--verbose`, cache file), `src/nodes/retry.rs::tests::{key_is_redacted_from_retry_reasons, redaction_covers_every_variant}`. The TUI shows only those errors' own text, so it needs no test of its own.
+
 ### Notes from the build (2026-12-19)
 
 - **Step 6's instant.** The check `wait >= remaining` and `sleep_until(now + wait)` use one `Instant` read *after* the failed attempt, not the one read at the top of the loop (step 1, which still sets the attempt's cap). With the loop-top instant, a wait could pass the check and still end past the deadline by up to the attempt's own duration. AC8's message for a 503 at t = 100 ms ("remaining budget 0.4 s") needs this reading.
