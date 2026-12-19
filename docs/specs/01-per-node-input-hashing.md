@@ -19,7 +19,7 @@
 |---|---|---|
 | Faster | 0 | Three extra SHA-256 hashes per cache write; negligible next to an LLM call. A lookup also reads each line's version; `get` already reads the whole file (`src/replay/mod.rs:89`), so there is no extra I/O. |
 | Reliable | + | Diff output names the cause of a change, and tells a node's own change apart from an upstream one; no change to which responses a replay returns. |
-| Lightweight | 0 | Each new cache line grows by a format-version field, three 64-character hex hashes (input, preamble, document) and two plain values (the model name and `max_tokens`): about 300 bytes with a typical model name (no hash for the node ID, Decision 01.7), plus one `"<id>":"<64 hex>"` pair per upstream input (P1). No new dependency: `sha2` and `similar` are already used (`Cargo.toml:17`, `Cargo.toml:23`). Measured at step 7: the stripped release binary grows by 40,552 bytes (13,700,080 → 13,740,632), twice the plan's "under 20 KiB" estimate; **for a person to accept or ask for a reduction** (see Size and build time). |
+| Lightweight | 0 | Each new cache line grows by a format-version field, three 64-character hex hashes (input, preamble, document) and two plain values (the model name and `max_tokens`): about 300 bytes with a typical model name (no hash for the node ID, Decision 01.7), plus one `"<id>":"<64 hex>"` pair per upstream input (P1). No new dependency: `sha2` and `similar` are already used (`Cargo.toml:17`, `Cargo.toml:23`). Measured at step 7: the stripped release binary grows by 40,552 bytes (13,700,080 → 13,740,632), twice the plan's "under 20 KiB" estimate; accepted (Decision 01.14). |
 
 ## Why Rust helps here
 
@@ -82,6 +82,8 @@ Recorded from the person's answers on 2026-12-18.
 - **01.11 Cache format version policy (answered 2026-12-18):** items 03 and 07 add only optional fields and stay at cache format version 1. Raise the version only when the meaning of an existing field changes.
 - **01.12 `ResponseCache::get` returns `Result` (answered 2026-12-18):** changing `get` from `Option` to `Result` is accepted. Nothing is published yet, so breaking changes are fine before item 06.
 - **01.13 Key change with matching hashes (answered 2026-12-18, revised the same day):** the five recorded components stay as they are (Decision 01.3 and AC2). General rule: when two entries' keys differ but every recorded component matches, `--diff` reports the node as `changed (reason unknown)`. It is a version-1 case of AC6 and covers tools and any future key component.
+- **01.14 Binary growth (answered 2026-12-19):** the stripped release binary's growth of 40,552 bytes (13,700,080 → 13,740,632), twice the plan's 20 KiB estimate, is accepted. It adds no dependency, is 0.3 % of the binary, and item 05's measured release profile (7,601,768 bytes, Decision 05.7) leaves ample room under its 10 MiB limit.
+- **01.15 Lookup slowdown (answered 2026-12-19):** `cache_lookup_1000/last` going from 163 µs to 768 µs (Benchmarks) is accepted for this item. The shortcut of skipping the version probe for lines that start with `{"version":` is rejected: it depends on byte layout and would let a newer line skip the AC9 check. Containment plan: backlog item 08, "Load the cache once (in-memory index)", which reads and checks the file once and serves lookups from memory.
 
 ## Open questions
 
@@ -216,7 +218,7 @@ Also unit tests of `from_json_line` (version 0, version 1, newer, newer with bro
 
 No new dependency; `Cargo.toml` is unchanged (`sha2`, `similar`, `serde_json` are already used), so no measurable build-time change is expected. The binary gains the reason logic and two serde types; expected growth is a few KiB, under 20 KiB stripped; the stripped release size before and after (`ls -l` of a stripped `target/release/dag-agent`) goes in the Ready-to-merge commit message, as do `cache_lookup_1000/{first,last}` before and after (P2).
 
-**Measured at step 7:** 13,700,080 bytes before, 13,740,632 after: +40,552 bytes (39.6 KiB), over the 20 KiB estimate. `Cargo.toml` and `Cargo.lock` are unchanged, so the growth is this item's serde types, `from_json_line`, `key_for` and the `--diff` reason logic. No containment is proposed in this item; a person decides whether to accept it or plan a reduction.
+**Measured at step 7:** 13,700,080 bytes before, 13,740,632 after: +40,552 bytes (39.6 KiB), over the 20 KiB estimate. `Cargo.toml` and `Cargo.lock` are unchanged, so the growth is this item's serde types, `from_json_line`, `key_for` and the `--diff` reason logic. Accepted (Decision 01.14).
 
 ### Steps (one commit each)
 
@@ -239,7 +241,7 @@ Item 00's cache-lookup benchmarks on the 1,000-line synthetic cache, median of `
 | `cache_lookup_1000_v1/last` | best, version 1 lines (new) | n/a | 1.269 ms |
 | `cache_lookup_1000_v1/first` | worst, version 1 lines (new) | n/a | 1.696 ms |
 
-Measured 2026-12-19, `master` in a scratch worktree and this branch back to back. The machine was busier than in an earlier `master` run the same day (81.2 µs / 592.8 µs), so only same-session pairs are compared. The `/last` increase is the version probe of the 999 earlier lines that AC9 requires (P2); it is a cost to the Faster goal for files with many lines (the TUI appends every run to one file), while a replay of `pipeline.toml` reads 3 lines. A possible reduction, not done here: skip the serde probe for lines that start with `{"version":` as `put` writes them.
+Measured 2026-12-19, `master` in a scratch worktree and this branch back to back. The machine was busier than in an earlier `master` run the same day (81.2 µs / 592.8 µs), so only same-session pairs are compared. The `/last` increase is the version probe of the 999 earlier lines that AC9 requires (P2); it is a cost to the Faster goal for files with many lines (the TUI appends every run to one file), while a replay of `pipeline.toml` reads 3 lines. Accepted for this item, with backlog item 08 as the containment plan (Decision 01.15).
 
 ### Plan decisions (settled by the person, 2026-12-19)
 
