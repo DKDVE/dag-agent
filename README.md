@@ -30,7 +30,7 @@
 ### Prerequisites
 
 - Rust 1.97.1 or later (required by `rig`)
-- An OpenAI-compatible endpoint. The default is `http://localhost:3001/v1`; to use another, change `BASE_URL` in `src/nodes/llm.rs` and rebuild.
+- An OpenAI-compatible endpoint. The default is `http://localhost:3001/v1`; to use another, set `DAG_AGENT_BASE_URL` or add a `[provider]` section to the pipeline (see [Provider and retries](#provider-and-retries)).
 
 ### Install
 
@@ -66,10 +66,29 @@ inputs = ["writer"]
 
 Models are written `openai:<model-name>`, whichever endpoint serves them. Each node also accepts an optional budget, shown here with its defaults: `budget = { max_tokens = 4096, max_tool_calls = 10, timeout_ms = 60000 }`.
 
+#### Provider and retries
+
+An optional `[provider]` section sets the endpoint and how failed calls are retried. Every field is optional; these are the defaults:
+
+```toml
+[provider]
+base_url = "http://localhost:3001/v1"  # DAG_AGENT_BASE_URL, if set, takes precedence
+api_key_env = "DAG_AGENT_API_KEY"      # the variable holding the API key
+max_attempts = 3                       # attempts per node, the first included
+backoff_base_ms = 500                  # wait bound before the first retry, doubling after
+backoff_max_ms = 8000                  # largest wait bound
+# attempt_timeout_ms = 20000           # cap per attempt; default: the node's remaining budget
+```
+
+The value of the variable named by `api_key_env` is sent to `base_url` as a bearer token, so only point it at a secret meant for that endpoint. `dag-agent plan` never writes a `[provider]` section; add it to the saved file by hand.
+
+Connection errors, HTTP 429 and 5xx replies are retried with full-jitter backoff; `Retry-After` is honoured on 429 and 503. A 429 whose body says `insufficient_quota`, and any other 4xx, fails the node at once. All attempts and waits share the node's `timeout_ms`: an attempt that gets no reply in time is not retried, and a wait that would run past the budget fails the node straight away. `--verbose` prints one line per retry, and the TUI shows a retry count on the node. None of these settings is part of the cache key, so recorded caches replay whatever the provider.
+
 ### Run It
 
 ```bash
-export FREELLMAPI_API_KEY="your-key"   # must be set, even if the endpoint ignores it
+export DAG_AGENT_API_KEY="your-key"    # must be set, even if the endpoint ignores it
+# FREELLMAPI_API_KEY still works, with a deprecation warning
 
 # Live run: records every response in the cache file
 ./target/release/dag-agent --config pipeline.toml --cache runs/run1.jsonl --verbose

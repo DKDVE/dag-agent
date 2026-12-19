@@ -1098,3 +1098,93 @@ async fn quiet_without_verbose() {
     assert_eq!(stderr(&with_retries), stderr(&without));
     assert_eq!(with_retries.stdout, without.stdout);
 }
+
+// AC11 — a replay miss is a live call
+
+const BASELINE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/ci/baseline.jsonl");
+
+#[tokio::test]
+async fn replay_miss_retries_like_live() {
+    let mock = MockServer::start(vec![
+        Reply::status(503),
+        Reply::ok("writer"),
+        Reply::status(503),
+        Reply::ok("critic"),
+    ])
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    // Only the first node's response is recorded.
+    let baseline = std::fs::read_to_string(BASELINE).unwrap();
+    let researcher = baseline
+        .lines()
+        .find(|l| l.contains("\"researcher\""))
+        .unwrap();
+    std::fs::write(dir.path().join("run.jsonl"), format!("{researcher}\n")).unwrap();
+    let output = run_pipeline(
+        dir.path(),
+        &provider_section(&mock.url, ""),
+        &["--replay"],
+        &[("DAG_AGENT_API_KEY", "k")],
+    )
+    .await;
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(mock.count(), 4);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "critic\n");
+}
+
+#[tokio::test]
+async fn replay_without_cache_file_warns() {
+    let mock = MockServer::start(vec![Reply::ok("x")]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let output = run_pipeline(
+        dir.path(),
+        &provider_section(&mock.url, ""),
+        &["--replay"],
+        &[("DAG_AGENT_API_KEY", "k")],
+    )
+    .await;
+    let stderr = stderr(&output);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("warning: no cache file at"), "{stderr}");
+    assert_eq!(mock.count(), 3);
+}
+
+// AC12 — only the successful response is cached
+
+#[tokio::test]
+async fn only_success_is_cached() {
+    let mut script = Vec::new();
+    for id in ["researcher", "writer", "critic"] {
+        script.extend([
+            Reply::status(503),
+            Reply::status(503),
+            Reply::ok(&format!("{id} output")),
+        ]);
+    }
+    let mock = MockServer::start(script).await;
+    let dir = tempfile::tempdir().unwrap();
+    let output = run_pipeline(
+        dir.path(),
+        &provider_section(&mock.url, ""),
+        &[],
+        &[("DAG_AGENT_API_KEY", "k")],
+    )
+    .await;
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(mock.count(), 9);
+    let cache = std::fs::read_to_string(dir.path().join("run.jsonl")).unwrap();
+    let entries: Vec<(String, String)> = cache
+        .lines()
+        .map(|line| {
+            let entry: serde_json::Value = serde_json::from_str(line).unwrap();
+            (
+                entry["node_id"].as_str().unwrap().to_owned(),
+                entry["response"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    let expected: Vec<(String, String)> = ["researcher", "writer", "critic"]
+        .map(|id| (id.to_owned(), format!("{id} output")))
+        .into();
+    assert_eq!(entries, expected);
+}
