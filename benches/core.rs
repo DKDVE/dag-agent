@@ -7,6 +7,7 @@
 //!
 //! Benchmark IDs (item 05 greps for them): `topological_sort`, `cache_key`,
 //! `replay_pipeline`, `cache_lookup_1000/last` and `cache_lookup_1000/first`.
+//! Item 01 adds `cache_lookup_1000_v1/last` and `cache_lookup_1000_v1/first`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -132,36 +133,65 @@ fn bench_replay_pipeline(
     Ok(())
 }
 
-/// Looks up the first and the last entry of a synthetic 1,000-line cache.
+/// Looks up the first and the last entry of a synthetic 1,000-line cache, in
+/// format version 0 (`cache_lookup_1000`) and in version 1, with key
+/// components and upstream hashes (`cache_lookup_1000_v1`).
 ///
 /// `ResponseCache::get` scans from the end of the file, so the last line is its
 /// best case and the first line, which needs every line parsed, its worst.
+/// After a match, the earlier lines still have their format version checked.
 fn bench_cache_lookup(c: &mut Criterion, rt: &Runtime, dir: &Path) -> anyhow::Result<()> {
-    let path = dir.join("synthetic.jsonl");
-    let lines: String = (0..SYNTHETIC_LINES)
-        .map(|i| {
-            let entry = serde_json::json!({
-                "key": synthetic_key(i),
-                "node_id": format!("node-{i}"),
-                "response": format!("Synthetic response number {i}. ").repeat(8),
-                "ts": "2026-01-01T00:00:00+00:00",
-            });
-            format!("{entry}\n")
-        })
-        .collect();
-    fs::write(&path, lines).context("could not write the synthetic cache")?;
-    let cache = ResponseCache::new(path);
+    for (group, version) in [("cache_lookup_1000", 0), ("cache_lookup_1000_v1", 1)] {
+        let path = dir.join(format!("{group}.jsonl"));
+        let lines: String = (0..SYNTHETIC_LINES)
+            .map(|i| format!("{}\n", synthetic_line(i, version)))
+            .collect();
+        fs::write(&path, lines).context("could not write the synthetic cache")?;
+        bench_lookup_group(c, rt, group, ResponseCache::new(path))?;
+    }
+    Ok(())
+}
 
+/// Returns synthetic cache line `i` in format `version` (0 or 1).
+fn synthetic_line(i: usize, version: u32) -> serde_json::Value {
+    let mut entry = serde_json::json!({
+        "key": synthetic_key(i),
+        "node_id": format!("node-{i}"),
+        "response": format!("Synthetic response number {i}. ").repeat(8),
+        "ts": "2026-01-01T00:00:00+00:00",
+    });
+    if version == 1 {
+        let hash = |n: usize| format!("{:064x}", i * 4 + n);
+        entry["version"] = 1.into();
+        entry["components"] = serde_json::json!({
+            "input_hash": hash(1),
+            "preamble_hash": hash(2),
+            "document_hash": null,
+            "model": "openai:auto",
+            "max_tokens": 4096,
+        });
+        entry["upstream"] = serde_json::json!({ format!("node-{}", i.saturating_sub(1)): hash(3) });
+    }
+    entry
+}
+
+/// Benchmarks lookups of the last and the first line of `cache`.
+fn bench_lookup_group(
+    c: &mut Criterion,
+    rt: &Runtime,
+    group: &str,
+    cache: ResponseCache,
+) -> anyhow::Result<()> {
     let cases = [("last", SYNTHETIC_LINES - 1), ("first", 0)];
     for (_, line) in cases {
         ensure!(
             rt.block_on(cache.get(&synthetic_key(line)))
                 .context("could not read the synthetic cache")?
                 .is_some(),
-            "synthetic cache misses line {line}"
+            "synthetic cache `{group}` misses line {line}"
         );
     }
-    let mut group = c.benchmark_group("cache_lookup_1000");
+    let mut group = c.benchmark_group(group);
     for (name, line) in cases {
         let key = synthetic_key(line);
         group.bench_function(name, |b| {
