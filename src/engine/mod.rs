@@ -7,11 +7,42 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::future::join_all;
+use tokio::time::Instant;
 
 use crate::config::NodeSpec;
 use crate::state::RunContext;
 
 pub use error::{EngineError, NodeError};
+
+tokio::task_local! {
+    /// Deadline of the node whose executor is being polled.
+    static NODE_DEADLINE: Instant;
+}
+
+/// Returns the deadline of the node being executed, or `None` outside
+/// [`execute`].
+///
+/// An executor that stops its own work at this instant returns its error
+/// before the engine's guard, which fires at the same instant, can replace it
+/// with [`EngineError::Timeout`].
+pub fn node_deadline() -> Option<Instant> {
+    NODE_DEADLINE.try_with(|deadline| *deadline).ok()
+}
+
+/// Returns the deadline for `spec`: [`node_deadline`] inside [`execute`],
+/// otherwise `budget.timeout_ms` from now, as for a direct call.
+pub fn deadline_for(spec: &NodeSpec) -> Instant {
+    node_deadline().unwrap_or_else(|| deadline_after(spec.budget.timeout_ms))
+}
+
+/// Returns the instant `timeout_ms` from now, or a far-off instant if that
+/// cannot be represented.
+fn deadline_after(timeout_ms: u64) -> Instant {
+    let now = Instant::now();
+    now.checked_add(Duration::from_millis(timeout_ms))
+        // About 30 years, as tokio itself uses for "never".
+        .unwrap_or_else(|| now + Duration::from_secs(86_400 * 365 * 30))
+}
 
 /// Runs a single node. Implementations must be safe to call concurrently.
 #[async_trait]
@@ -129,8 +160,9 @@ fn find_cycle(
 ///
 /// Each node receives the outputs of the nodes listed in its `inputs`, which
 /// may come from any earlier layer, as well as `ctx`. It is limited to its
-/// `budget.timeout_ms`. Outputs are returned in layer order, regardless of which
-/// node finishes first.
+/// `budget.timeout_ms`, a single budget for everything the node does: the
+/// executor can read the deadline with [`node_deadline`]. Outputs are returned
+/// in layer order, regardless of which node finishes first.
 ///
 /// # Errors
 ///
@@ -181,8 +213,11 @@ async fn run_node(
     }
 
     let timeout_ms = spec.budget.timeout_ms;
-    let run = executor.execute(spec, &inputs, ctx);
-    match tokio::time::timeout(Duration::from_millis(timeout_ms), run).await {
+    // Computed once: an executor that stops at this same instant is polled
+    // before the guard below and reports its own error.
+    let deadline = deadline_after(timeout_ms);
+    let run = NODE_DEADLINE.scope(deadline, executor.execute(spec, &inputs, ctx));
+    match tokio::time::timeout_at(deadline, run).await {
         Ok(Ok(output)) => Ok(NodeOutput {
             node_id: spec.id.clone(),
             output,
@@ -419,6 +454,55 @@ mod tests {
             "{result:?}"
         );
         Ok(())
+    }
+
+    /// Records the deadline it sees.
+    #[derive(Default)]
+    struct DeadlineProbe {
+        seen: Mutex<Vec<Option<Instant>>>,
+    }
+
+    #[async_trait]
+    impl NodeExecutor for DeadlineProbe {
+        async fn execute(
+            &self,
+            spec: &NodeSpec,
+            _inputs: &HashMap<String, String>,
+            _ctx: &RunContext,
+        ) -> Result<String, NodeError> {
+            // Lets the other node of the layer run in between.
+            tokio::task::yield_now().await;
+            self.seen.lock().await.push(node_deadline());
+            Ok(spec.id.clone())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn executor_sees_engine_deadline() -> Result<(), EngineError> {
+        assert_eq!(node_deadline(), None);
+        let mut nodes = [node("a", &[]), node("b", &[])];
+        nodes[0].budget.timeout_ms = 500;
+        nodes[1].budget.timeout_ms = 700;
+        let start = Instant::now();
+        let probe = DeadlineProbe::default();
+        execute(&topological_sort(&nodes)?, &probe, &RunContext::default()).await?;
+
+        // Both nodes run concurrently in one task, each seeing its own deadline.
+        assert_eq!(
+            *probe.seen.lock().await,
+            [
+                Some(start + Duration::from_millis(500)),
+                Some(start + Duration::from_millis(700))
+            ]
+        );
+        assert_eq!(node_deadline(), None);
+        assert_eq!(deadline_for(&nodes[0]), start + Duration::from_millis(500));
+        Ok(())
+    }
+
+    #[test]
+    fn huge_timeout_does_not_overflow() {
+        assert!(deadline_after(u64::MAX) > Instant::now());
     }
 
     /// Builds nodes `0..n` with an edge `i -> j` wherever `edge(i, j)` is true.

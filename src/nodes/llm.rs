@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::time::Duration;
 
 use async_trait::async_trait;
 use rig::completion::FinishReason;
@@ -11,9 +10,10 @@ use rig::http_client::DynHttpClient;
 use rig::providers::openai::{OpenAI, OpenAIConfig};
 use rig::run::PromptError;
 use rig::AgentBuilder;
+use tokio::time::Instant;
 
 use crate::config::NodeSpec;
-use crate::engine::{NodeError, NodeExecutor};
+use crate::engine::{self, NodeError, NodeExecutor};
 use crate::state::RunContext;
 
 use super::provider::Provider;
@@ -108,7 +108,8 @@ impl NodeExecutor for RigNodeExecutor {
     ///   missing, or the node declares tools, which have no implementation yet.
     /// - [`NodeError::BudgetExhausted`] if the reply is cut off at
     ///   `budget.max_tokens` or the tool-call limit is reached.
-    /// - [`NodeError::Timeout`] if the call takes longer than `budget.timeout_ms`.
+    /// - [`NodeError::Timeout`] if no reply arrives before the node's deadline
+    ///   ([`engine::deadline_for`]).
     async fn execute(
         &self,
         spec: &NodeSpec,
@@ -139,9 +140,14 @@ impl NodeExecutor for RigNodeExecutor {
             .build();
 
         let call = agent.prompt(prompt).run();
-        let response = tokio::time::timeout(Duration::from_millis(budget.timeout_ms), call)
+        let started = Instant::now();
+        let deadline = engine::deadline_for(spec);
+        let response = tokio::time::timeout_at(deadline, call)
             .await
-            .map_err(|_| NodeError::Timeout(format!("no reply within {} ms", budget.timeout_ms)))?
+            .map_err(|_| {
+                let waited = deadline.saturating_duration_since(started).as_millis();
+                NodeError::Timeout(format!("no reply within {waited} ms"))
+            })?
             .map_err(prompt_error)?;
 
         let finish_reason = response

@@ -26,6 +26,8 @@ similar = "2"
 
 [dev-dependencies]
 proptest = "1"
+# Paused-clock tests; `full` does not include `test-util`.
+tokio = { version = "1.54", features = ["test-util"] }
 criterion = "0.5"
 tempfile = "3.27"
 
