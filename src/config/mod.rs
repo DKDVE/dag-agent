@@ -67,6 +67,23 @@ impl ProviderSpec {
     /// one hour.
     pub const MAX_DURATION_MS: u64 = 3_600_000;
 
+    /// Checks that `url`, the value of `setting`, starts with `http://` or
+    /// `https://`. Shared by the TOML's `base_url` and the
+    /// `DAG_AGENT_BASE_URL` environment variable.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::InvalidProvider`] naming `setting` and `url`.
+    pub fn check_base_url(url: &str, setting: &str) -> Result<(), ConfigError> {
+        if url.starts_with("http://") || url.starts_with("https://") {
+            return Ok(());
+        }
+        Err(ConfigError::InvalidProvider {
+            provider: Self::DEFAULT_NAME.into(),
+            reason: format!("{setting} must start with http:// or https://, got `{url}`"),
+        })
+    }
+
     /// Checks every field that is set.
     fn validate(&self) -> Result<(), ConfigError> {
         let invalid = |reason: String| ConfigError::InvalidProvider {
@@ -74,11 +91,7 @@ impl ProviderSpec {
             reason,
         };
         if let Some(url) = &self.base_url {
-            if !(url.starts_with("http://") || url.starts_with("https://")) {
-                return Err(invalid(format!(
-                    "base_url must start with http:// or https://, got `{url}`"
-                )));
-            }
+            Self::check_base_url(url, "base_url")?;
         }
         if self
             .api_key_env

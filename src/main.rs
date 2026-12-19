@@ -126,6 +126,9 @@ async fn main() -> anyhow::Result<ExitCode> {
     let dag = Dag::from_toml(&config).context("could not load the pipeline")?;
     let provider = Provider::from_env(dag.provider.as_ref());
     if cli.ui {
+        // `DAG_AGENT_BASE_URL` is checked before the UI takes over the
+        // terminal; the TOML's own `base_url` was checked when it loaded.
+        provider.check().context("invalid provider settings")?;
         warn_legacy_key(&provider);
         ui::run(UiOptions {
             config,
@@ -266,8 +269,9 @@ fn warn_legacy_key(provider: &Provider) {
 /// Checks that the cache file and API key suit the requested kind of run.
 ///
 /// A live run must not start from an existing cache file, since it would
-/// silently return old responses. A replay needs no API key if its cache file
-/// exists; should a response be missing from it, the node reports the key.
+/// silently return old responses. A replay needs no API key and no valid
+/// endpoint if its cache file exists; should a response be missing from it,
+/// the node reports the problem.
 fn check_run_mode(replay: bool, cache_path: &Path, provider: &Provider) -> anyhow::Result<()> {
     let cache_exists = cache_path
         .try_exists()
@@ -275,6 +279,10 @@ fn check_run_mode(replay: bool, cache_path: &Path, provider: &Provider) -> anyho
     if replay && cache_exists {
         return Ok(());
     }
+    // Like the key, the endpoint matters only once a live call may be made.
+    // `DAG_AGENT_BASE_URL` is checked here, before any node runs; the TOML's
+    // own `base_url` was checked when the pipeline loaded.
+    provider.check().context("invalid provider settings")?;
     ensure!(
         !cache_exists,
         "cache file `{}` already exists. Pass --replay to reuse it, or choose another --cache path.",

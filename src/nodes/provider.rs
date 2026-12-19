@@ -6,7 +6,7 @@ use std::env::VarError;
 use std::fmt;
 use std::time::Duration;
 
-use crate::config::ProviderSpec;
+use crate::config::{ConfigError, ProviderSpec};
 use crate::engine::NodeError;
 
 /// Environment variable holding the API key unless `api_key_env` names another.
@@ -72,6 +72,8 @@ pub enum KeyLookup {
 pub struct Provider {
     name: String,
     base_url: String,
+    /// Where `base_url` came from: [`BASE_URL_VAR`], `base_url` or the default.
+    base_url_from: &'static str,
     key: KeySource,
     max_attempts: u32,
     backoff_base: Duration,
@@ -86,14 +88,13 @@ impl Provider {
     /// The base URL is `env(BASE_URL_VAR)` if it is set and not blank, else
     /// `spec.base_url`, else [`DEFAULT_BASE_URL`]. Absent settings take their
     /// defaults. The API key is not read here but each time a node runs.
+    ///
+    /// A [`BASE_URL_VAR`] that is not an `http://` or `https://` URL is kept
+    /// as given; [`check`](Self::check) reports it.
     pub fn from_config(spec: Option<&ProviderSpec>, env: EnvLookup<'_>) -> Self {
         let default = ProviderSpec::default();
         let spec = spec.unwrap_or(&default);
-        let base_url = env(BASE_URL_VAR)
-            .ok()
-            .filter(|url| !url.trim().is_empty())
-            .or_else(|| spec.base_url.clone())
-            .unwrap_or_else(|| DEFAULT_BASE_URL.to_owned());
+        let (base_url, base_url_from) = resolve_base_url(spec, env);
         let key = match &spec.api_key_env {
             Some(name) => KeySource::Var {
                 name: name.clone(),
@@ -108,6 +109,7 @@ impl Provider {
         Self {
             name: ProviderSpec::DEFAULT_NAME.to_owned(),
             base_url,
+            base_url_from,
             key,
             max_attempts: spec
                 .max_attempts
@@ -129,6 +131,18 @@ impl Provider {
     /// environment.
     pub fn from_env(spec: Option<&ProviderSpec>) -> Self {
         Self::from_config(spec, &|name| std::env::var(name))
+    }
+
+    /// Checks the base URL, which may come from [`BASE_URL_VAR`] and so was
+    /// not checked when the pipeline was loaded. Call it before a run starts;
+    /// [`RigNodeExecutor`](super::RigNodeExecutor) also calls it for each node.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::InvalidProvider`] naming the setting the URL
+    /// came from if it does not start with `http://` or `https://`.
+    pub fn check(&self) -> Result<(), ConfigError> {
+        ProviderSpec::check_base_url(&self.base_url, self.base_url_from)
     }
 
     /// Uses `key` as the API key instead of reading an environment variable.
@@ -224,11 +238,25 @@ impl Provider {
     }
 }
 
+/// Returns the base URL and the setting it came from: `env(BASE_URL_VAR)` if
+/// set and not blank, else `spec.base_url`, else [`DEFAULT_BASE_URL`]. The one
+/// place the endpoint is resolved.
+fn resolve_base_url(spec: &ProviderSpec, env: EnvLookup<'_>) -> (String, &'static str) {
+    if let Some(url) = env(BASE_URL_VAR).ok().filter(|url| !url.trim().is_empty()) {
+        return (url, BASE_URL_VAR);
+    }
+    match &spec.base_url {
+        Some(url) => (url.clone(), "base_url"),
+        None => (DEFAULT_BASE_URL.to_owned(), "the default base URL"),
+    }
+}
+
 impl Default for Provider {
-    /// The provider of a pipeline without a `[provider]` section, ignoring the
-    /// environment's [`BASE_URL_VAR`].
+    /// The provider of a pipeline without a `[provider]` section, reading the
+    /// process environment: the same as `Provider::from_env(None)`, and as the
+    /// provider of [`RigNodeExecutor::default`](super::RigNodeExecutor).
     fn default() -> Self {
-        Self::from_config(None, &|_| Err(VarError::NotPresent))
+        Self::from_env(None)
     }
 }
 
@@ -277,9 +305,14 @@ mod tests {
         }
     }
 
+    /// The default provider, independent of the process environment.
+    fn plain() -> Provider {
+        Provider::from_config(None, &env_of(&[]))
+    }
+
     #[test]
     fn lookup_key_cases() {
-        let default = Provider::default();
+        let default = plain();
         let missing = |name: &str, problem| KeyLookup::Missing {
             name: name.into(),
             problem,
@@ -354,7 +387,7 @@ mod tests {
             assert_eq!(provider.api_key(&env).ok().as_deref(), key, "{vars:?}");
         }
 
-        let in_code = Provider::default().with_api_key("secret");
+        let in_code = plain().with_api_key("secret");
         assert_eq!(in_code.lookup_key(&env_of(&[])), KeyLookup::InCode);
         assert_eq!(in_code.api_key(&env_of(&[])), Ok("secret".into()));
         let debug = format!("{in_code:?}");
@@ -362,7 +395,7 @@ mod tests {
         assert!(!debug.contains("secret"), "{debug}");
 
         assert_eq!(
-            Provider::default().api_key(&env_of(&[])),
+            plain().api_key(&env_of(&[])),
             Err(NodeError::ProviderError(
                 "environment variable DAG_AGENT_API_KEY is not set".into()
             ))
@@ -393,8 +426,27 @@ mod tests {
     }
 
     #[test]
+    fn env_base_url_is_checked() {
+        let toml = ProviderSpec {
+            base_url: Some("http://toml/v1".into()),
+            ..ProviderSpec::default()
+        };
+        let check = |vars: &[(&str, Option<&str>)]| {
+            Provider::from_config(Some(&toml), &env_of(vars))
+                .check()
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(check(&[]), Ok(()));
+        assert_eq!(check(&[(BASE_URL_VAR, Some("https://env/v1"))]), Ok(()));
+        assert_eq!(
+            check(&[(BASE_URL_VAR, Some("localhost:3001/v1"))]),
+            Err("provider `default`: DAG_AGENT_BASE_URL must start with http:// or https://, got `localhost:3001/v1`".into())
+        );
+    }
+
+    #[test]
     fn defaults_apply() {
-        let provider = Provider::default();
+        let provider = plain();
         assert_eq!(provider.name(), "default");
         assert_eq!(provider.max_attempts(), 3);
         assert_eq!(provider.backoff_base(), Duration::from_millis(500));

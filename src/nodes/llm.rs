@@ -46,10 +46,10 @@ pub struct RigNodeExecutor {
 }
 
 impl RigNodeExecutor {
-    /// Creates an executor for the provider of a pipeline without a
+    /// Creates an executor for [`Provider::default`]: a pipeline without a
     /// `[provider]` section, honouring `DAG_AGENT_BASE_URL`.
     pub fn new() -> Self {
-        Self::with_provider(Provider::from_env(None))
+        Self::with_provider(Provider::default())
     }
 
     /// Creates an executor that sends its requests to `provider`.
@@ -123,8 +123,9 @@ impl NodeExecutor for RigNodeExecutor {
     ///
     /// # Errors
     ///
-    /// - [`NodeError::ProviderError`] if the provider is unsupported, the API
-    ///   key is missing, the request fails for good, retries run out, or a wait before a retry
+    /// - [`NodeError::ProviderError`] if the provider is unsupported, the base
+    ///   URL is not `http://` or `https://`, the API key is missing, the
+    ///   request fails for good, retries run out, or a wait before a retry
     ///   would end past the node's deadline. Every exact copy of the API key
     ///   in an error message is replaced with `<redacted>`.
     /// - [`NodeError::ValidationError`] if the model name is empty, an input is
@@ -147,6 +148,9 @@ impl NodeExecutor for RigNodeExecutor {
             )));
         }
         let prompt = user_message(spec, inputs, ctx)?;
+        self.provider
+            .check()
+            .map_err(|error| NodeError::ProviderError(error.to_string()))?;
         let key = self.provider.api_key(&|name| std::env::var(name))?;
         // Provider replies are relayed in error messages, and some echo the key.
         self.call(spec, model, prompt, &key)

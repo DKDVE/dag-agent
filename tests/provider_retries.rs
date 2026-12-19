@@ -281,6 +281,110 @@ async fn env_overrides_toml_endpoint() {
     assert_eq!((a.count(), b.count()), (0, 3));
 }
 
+#[tokio::test]
+async fn invalid_env_endpoint_fails_before_run() {
+    let mock = MockServer::start(vec![Reply::ok("x")]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let output = run_pipeline(
+        dir.path(),
+        &provider_section(&mock.url, ""),
+        &[],
+        &[
+            ("DAG_AGENT_API_KEY", "k"),
+            ("DAG_AGENT_BASE_URL", "localhost:3001/v1"),
+        ],
+    )
+    .await;
+    let message = stderr(&output);
+    assert_eq!(output.status.code(), Some(1), "{message}");
+    assert!(
+        message.contains(
+            "provider `default`: DAG_AGENT_BASE_URL must start with http:// or https://, got `localhost:3001/v1`"
+        ),
+        "{message}"
+    );
+    // Refused by `main` before the run, not by a node during it.
+    assert!(message.contains("invalid provider settings"), "{message}");
+    assert!(!message.contains("node `"), "{message}");
+    assert!(!message.contains("pipeline run failed"), "{message}");
+    assert_eq!(mock.count(), 0);
+    assert!(!dir.path().join("run.jsonl").exists());
+
+    // A replay whose cache holds every response needs no endpoint.
+    std::fs::copy(BASELINE, dir.path().join("full.jsonl")).unwrap();
+    let config = pipeline_with(dir.path(), "");
+    let replay = run_binary(
+        dir.path(),
+        &[
+            "--config",
+            config.to_str().unwrap(),
+            "--replay",
+            "--cache",
+            "full.jsonl",
+        ],
+        &[("DAG_AGENT_BASE_URL", "localhost:3001/v1")],
+    )
+    .await;
+    assert!(replay.status.success(), "{}", stderr(&replay));
+
+    let output = run_binary(
+        dir.path(),
+        &["plan", "write a haiku", "--dry-run"],
+        &[
+            ("DAG_AGENT_API_KEY", "k"),
+            ("DAG_AGENT_BASE_URL", "ftp://x"),
+        ],
+    )
+    .await;
+    let message = stderr(&output);
+    assert_eq!(output.status.code(), Some(1), "{message}");
+    assert!(message.contains("invalid provider settings"), "{message}");
+    assert!(
+        message.contains("DAG_AGENT_BASE_URL must start with"),
+        "{message}"
+    );
+    assert!(
+        !message.contains("could not generate a pipeline"),
+        "{message}"
+    );
+}
+
+/// Variable through which [`defaults_share_endpoint_resolution`] hands the
+/// expected endpoint to its child process.
+const CHILD_ENDPOINT: &str = "DAG_AGENT_TEST_CHILD_ENDPOINT";
+
+/// Both defaults honour `DAG_AGENT_BASE_URL` through the same resolution. The
+/// variable is set only in a child process running
+/// [`defaults_agree_in_child`], so no test here changes the environment.
+#[test]
+fn defaults_share_endpoint_resolution() {
+    let url = "http://env.example/v1";
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "defaults_agree_in_child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("DAG_AGENT_BASE_URL", url)
+        .env(CHILD_ENDPOINT, url)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}{}", stderr(&output));
+    assert!(stdout.contains("1 passed"), "{stdout}");
+}
+
+/// Run by [`defaults_share_endpoint_resolution`] with `DAG_AGENT_BASE_URL` set.
+#[test]
+#[ignore = "run in a child process by defaults_share_endpoint_resolution"]
+fn defaults_agree_in_child() {
+    let expected = std::env::var(CHILD_ENDPOINT).expect("run by the parent test");
+    assert_eq!(Provider::default().base_url(), expected);
+    assert_eq!(RigNodeExecutor::default().provider().base_url(), expected);
+    assert_eq!(RigNodeExecutor::new().provider().base_url(), expected);
+}
+
 /// Checks the resolution only: a real request to port 3001 could reach a
 /// developer's own endpoint.
 #[test]
@@ -639,14 +743,14 @@ async fn fake_and_mock_agree() {
         ..ProviderSpec::default()
     };
 
-    // 503 with `Retry-After: 2`, then 200.
+    // 503 with `Retry-After: 1`, then 200.
     let mock = MockServer::start(vec![
-        Reply::Status(503, vec![("Retry-After", "2".into())], String::new()),
+        Reply::Status(503, vec![("Retry-After", "1".into())], String::new()),
         Reply::ok("x"),
     ])
     .await;
     let fake = FakeTransport::new(vec![
-        Fake::Status(Duration::ZERO, 503, vec![("retry-after", "2")], ""),
+        Fake::Status(Duration::ZERO, 503, vec![("retry-after", "1")], ""),
         Fake::Ok(Duration::ZERO, "x".into()),
     ]);
     let (mock_events, fake_events) = (Arc::new(Events::default()), Arc::new(Events::default()));
@@ -665,7 +769,7 @@ async fn fake_and_mock_agree() {
             .map(|e| (e.attempt, e.reason.clone(), e.wait))
             .collect()
     };
-    assert_eq!(summary(&mock_events), [(2, "HTTP 503".to_owned(), secs(2))]);
+    assert_eq!(summary(&mock_events), [(2, "HTTP 503".to_owned(), secs(1))]);
     assert_eq!(summary(&fake_events), summary(&mock_events));
 
     // 401.
