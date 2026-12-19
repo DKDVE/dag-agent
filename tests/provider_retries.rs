@@ -8,15 +8,25 @@
 //! time.
 
 use std::collections::{HashMap, VecDeque};
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use rig::http_client::{
+    self, Bytes, DynHttpClient, HeaderMap, HeaderValue, HttpClientExt, LazyBody, MultipartForm,
+    Request as HttpRequest, Response, StatusCode, StreamingResponse,
+};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::time::Instant;
 
 use dag_agent::config::{AgentSpec, NodeBudget, NodeSpec, ProviderSpec};
-use dag_agent::nodes::{Provider, RigNodeExecutor, DEFAULT_BASE_URL};
+use dag_agent::engine::{self, EngineError, NodeError, NodeExecutor, NodeOutput};
+use dag_agent::nodes::{
+    Jitter, Provider, RetryEvent, RetryObserver, RigNodeExecutor, DEFAULT_BASE_URL,
+};
 use dag_agent::state::RunContext;
 
 const PIPELINE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/pipeline.toml");
@@ -393,4 +403,646 @@ fn plan_uses_default_endpoint() {
         Provider::from_config(None, &no_env).base_url(),
         DEFAULT_BASE_URL
     );
+}
+
+// The fake transport and helpers for in-process tests
+
+/// What the fake transport does with one request.
+#[derive(Debug, Clone)]
+enum Fake {
+    /// After the delay, a successful chat completion with this text.
+    Ok(Duration, String),
+    /// After the delay, a failure with this status and headers, and this body.
+    Status(
+        Duration,
+        u16,
+        Vec<(&'static str, &'static str)>,
+        &'static str,
+    ),
+    /// At once, the error rig's reqwest transport gives for a refused
+    /// connection.
+    Refused,
+    /// Never answers.
+    Hang,
+}
+
+fn fail(status: u16) -> Fake {
+    Fake::Status(Duration::ZERO, status, vec![], "")
+}
+
+/// A rig transport that answers from a script, as rig's reqwest transport
+/// would, and records when each request was sent. Once the script is used up,
+/// its last step is repeated.
+#[derive(Clone, Default)]
+struct FakeTransport {
+    script: Arc<Mutex<VecDeque<Fake>>>,
+    sent: Arc<Mutex<Vec<Instant>>>,
+}
+
+impl FakeTransport {
+    fn new(script: Vec<Fake>) -> Self {
+        Self {
+            script: Arc::new(Mutex::new(script.into())),
+            sent: Arc::default(),
+        }
+    }
+
+    fn sent(&self) -> Vec<Instant> {
+        self.sent.lock().unwrap().clone()
+    }
+}
+
+fn unsupported() -> http_client::Error {
+    http_client::Error::permanent("not supported by the fake transport")
+}
+
+impl HttpClientExt for FakeTransport {
+    fn send(
+        &self,
+        _request: HttpRequest<Bytes>,
+    ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + Send + 'static {
+        self.sent.lock().unwrap().push(Instant::now());
+        let step = {
+            let mut script = self.script.lock().unwrap();
+            if script.len() > 1 {
+                script.pop_front()
+            } else {
+                script.front().cloned()
+            }
+        };
+        async move {
+            match step.unwrap_or(Fake::Refused) {
+                Fake::Ok(delay, text) => {
+                    tokio::time::sleep(delay).await;
+                    let body = Bytes::from(completion(&text));
+                    let body: LazyBody = Box::pin(async move { Ok(body) });
+                    Ok(Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(body)
+                        .unwrap())
+                }
+                Fake::Status(delay, status, headers, body) => {
+                    tokio::time::sleep(delay).await;
+                    let mut map = HeaderMap::new();
+                    map.insert("content-type", HeaderValue::from_static("application/json"));
+                    for (name, value) in headers {
+                        map.insert(name, HeaderValue::from_static(value));
+                    }
+                    let status = StatusCode::from_u16(status).unwrap();
+                    Err(http_client::Error::non_success_with_details(
+                        status,
+                        map,
+                        body.into(),
+                    ))
+                }
+                Fake::Refused => Err(http_client::Error::transient("connection refused")),
+                Fake::Hang => std::future::pending().await,
+            }
+        }
+    }
+
+    fn send_multipart(
+        &self,
+        _request: HttpRequest<MultipartForm>,
+    ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + Send + 'static {
+        std::future::ready(Err(unsupported()))
+    }
+
+    fn send_streaming(
+        &self,
+        _request: HttpRequest<Bytes>,
+    ) -> impl Future<Output = http_client::Result<StreamingResponse>> + Send {
+        std::future::ready(Err(unsupported()))
+    }
+}
+
+/// Always waits zero.
+struct Zero;
+
+impl Jitter for Zero {
+    fn pick(&self, _bound: Duration) -> Duration {
+        Duration::ZERO
+    }
+}
+
+/// Always waits the whole bound.
+struct Full;
+
+impl Jitter for Full {
+    fn pick(&self, bound: Duration) -> Duration {
+        bound
+    }
+}
+
+/// Records every retry.
+#[derive(Default)]
+struct Events(Mutex<Vec<RetryEvent>>);
+
+impl RetryObserver for Events {
+    fn on_retry(&self, event: &RetryEvent) {
+        self.0.lock().unwrap().push(event.clone());
+    }
+}
+
+/// An executor for `spec` over the fake transport, with a key given in code.
+fn fake_executor(
+    spec: &ProviderSpec,
+    fake: &FakeTransport,
+    jitter: Arc<dyn Jitter>,
+) -> RigNodeExecutor {
+    RigNodeExecutor::with_provider(
+        Provider::from_config(Some(spec), &no_env).with_api_key("test-key"),
+    )
+    .with_jitter(jitter)
+    .with_http_client(DynHttpClient::new(fake.clone()))
+}
+
+/// What a run of one node through the engine did.
+struct Outcome {
+    result: Result<Vec<NodeOutput>, EngineError>,
+    /// When the run ended, from its start.
+    ended: Duration,
+    /// When each request was sent, from the start.
+    sent: Vec<Duration>,
+}
+
+impl Outcome {
+    /// The node's own error, failing the test on any other result.
+    fn node_error(&self) -> &NodeError {
+        match &self.result {
+            Err(EngineError::NodeFailed { source, .. }) => source,
+            other => panic!("expected NodeFailed, got {other:?}"),
+        }
+    }
+
+    /// Waits between consecutive requests.
+    fn waits(&self) -> Vec<Duration> {
+        self.sent.windows(2).map(|w| w[1] - w[0]).collect()
+    }
+}
+
+/// Runs one node with `timeout_ms` through [`engine::execute`] over the fake
+/// transport.
+async fn run_fake(
+    spec: ProviderSpec,
+    timeout_ms: u64,
+    jitter: Arc<dyn Jitter>,
+    script: Vec<Fake>,
+) -> Outcome {
+    let fake = FakeTransport::new(script);
+    let executor = fake_executor(&spec, &fake, jitter);
+    let mut nodes = [node("a")];
+    nodes[0].budget.timeout_ms = timeout_ms;
+    let start = Instant::now();
+    let layers = engine::topological_sort(&nodes).unwrap();
+    let result = engine::execute(&layers, &executor, &RunContext::default()).await;
+    Outcome {
+        result,
+        ended: start.elapsed(),
+        sent: fake.sent().iter().map(|t| *t - start).collect(),
+    }
+}
+
+/// Asserts `actual` is within 1 ms after `expected`: tokio's timer rounds
+/// deadlines up to whole milliseconds.
+fn assert_near(actual: Duration, expected: Duration) {
+    assert!(
+        actual >= expected && actual <= expected + Duration::from_millis(1),
+        "{actual:?} is not {expected:?}"
+    );
+}
+
+fn secs(s: u64) -> Duration {
+    Duration::from_secs(s)
+}
+
+fn ms(ms: u64) -> Duration {
+    Duration::from_millis(ms)
+}
+
+/// Runs one node on `executor` directly.
+async fn execute(executor: &RigNodeExecutor) -> Result<String, NodeError> {
+    executor
+        .execute(&node("a"), &HashMap::new(), &RunContext::default())
+        .await
+}
+
+// Both doubles behave alike
+
+/// A 503 with `Retry-After`, a 401 and a refused connection come out the
+/// same through the real socket and the fake transport.
+#[tokio::test]
+async fn fake_and_mock_agree() {
+    let two = ProviderSpec {
+        max_attempts: Some(2),
+        ..ProviderSpec::default()
+    };
+
+    // 503 with `Retry-After: 2`, then 200.
+    let mock = MockServer::start(vec![
+        Reply::Status(503, vec![("Retry-After", "2".into())], String::new()),
+        Reply::ok("x"),
+    ])
+    .await;
+    let fake = FakeTransport::new(vec![
+        Fake::Status(Duration::ZERO, 503, vec![("retry-after", "2")], ""),
+        Fake::Ok(Duration::ZERO, "x".into()),
+    ]);
+    let (mock_events, fake_events) = (Arc::new(Events::default()), Arc::new(Events::default()));
+    let via_mock =
+        execute(&executor(&mock.url, two.clone()).with_retry_observer(mock_events.clone())).await;
+    let via_fake = execute(
+        &fake_executor(&two, &fake, Arc::new(Zero)).with_retry_observer(fake_events.clone()),
+    )
+    .await;
+    assert_eq!(via_mock, Ok("x".into()));
+    assert_eq!(via_fake, via_mock);
+    let summary = |events: &Events| -> Vec<(u32, String, Duration)> {
+        let events = events.0.lock().unwrap();
+        events
+            .iter()
+            .map(|e| (e.attempt, e.reason.clone(), e.wait))
+            .collect()
+    };
+    assert_eq!(summary(&mock_events), [(2, "HTTP 503".to_owned(), secs(2))]);
+    assert_eq!(summary(&fake_events), summary(&mock_events));
+
+    // 401.
+    let mock = MockServer::start(vec![Reply::status(401)]).await;
+    let fake = FakeTransport::new(vec![fail(401)]);
+    let via_mock = execute(&executor(&mock.url, two.clone())).await;
+    let via_fake = execute(&fake_executor(&two, &fake, Arc::new(Zero))).await;
+    assert!(
+        matches!(&via_mock, Err(NodeError::ProviderError(m)) if m.starts_with("default: ")),
+        "{via_mock:?}"
+    );
+    assert_eq!(via_fake, via_mock);
+    assert_eq!((mock.count(), fake.sent().len()), (1, 1));
+
+    // A refused connection: a port nothing listens on.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let closed = format!("http://127.0.0.1:{port}/v1");
+    let fake = FakeTransport::new(vec![Fake::Refused]);
+    let via_socket = execute(&executor(&closed, two.clone()).with_jitter(Arc::new(Zero))).await;
+    let via_fake = execute(&fake_executor(&two, &fake, Arc::new(Zero))).await;
+    let prefix = "default: 2 attempts failed, last: connection error: ";
+    for result in [&via_socket, &via_fake] {
+        assert!(
+            matches!(result, Err(NodeError::ProviderError(m)) if m.starts_with(prefix)),
+            "{result:?}"
+        );
+    }
+}
+
+// AC3 — transient failures are retried
+
+#[tokio::test]
+async fn transient_errors_are_retried() {
+    for status in [429, 503] {
+        let mock = MockServer::start(vec![
+            Reply::status(status),
+            Reply::status(status),
+            Reply::ok("done"),
+        ])
+        .await;
+        let result =
+            execute(&executor(&mock.url, ProviderSpec::default()).with_jitter(Arc::new(Zero)))
+                .await;
+        assert_eq!(result, Ok("done".into()), "{status}");
+        assert_eq!(mock.count(), 3, "{status}");
+    }
+    let fake = FakeTransport::new(vec![Fake::Refused, Fake::Ok(Duration::ZERO, "done".into())]);
+    let result = execute(&fake_executor(
+        &ProviderSpec::default(),
+        &fake,
+        Arc::new(Zero),
+    ))
+    .await;
+    assert_eq!(result, Ok("done".into()));
+    assert_eq!(fake.sent().len(), 2);
+}
+
+// AC4 — permanent failures are not
+
+#[tokio::test]
+async fn permanent_errors_are_not_retried() {
+    for status in [400, 401] {
+        let mock = MockServer::start(vec![Reply::status(status), Reply::ok("never")]).await;
+        let result =
+            execute(&executor(&mock.url, ProviderSpec::default()).with_jitter(Arc::new(Zero)))
+                .await;
+        assert!(
+            matches!(result, Err(NodeError::ProviderError(_))),
+            "{status}: {result:?}"
+        );
+        assert_eq!(mock.count(), 1, "{status}");
+    }
+}
+
+// Decision P3 — an exhausted quota is permanent
+
+#[tokio::test]
+async fn quota_429_is_not_retried() {
+    let body = r#"{"error":{"code":"insufficient_quota","message":"You exceeded your quota."}}"#;
+    let mock = MockServer::start(vec![
+        Reply::Status(429, vec![], body.into()),
+        Reply::ok("never"),
+    ])
+    .await;
+    let result =
+        execute(&executor(&mock.url, ProviderSpec::default()).with_jitter(Arc::new(Zero))).await;
+    assert!(
+        matches!(&result, Err(NodeError::ProviderError(m)) if m.contains("insufficient_quota")),
+        "{result:?}"
+    );
+    assert_eq!(mock.count(), 1);
+}
+
+#[tokio::test]
+async fn other_429_is_retried() {
+    let mock = MockServer::start(vec![
+        Reply::Status(
+            429,
+            vec![],
+            r#"{"error":{"code":"rate_limit_exceeded"}}"#.into(),
+        ),
+        Reply::Status(429, vec![], "slow down".into()),
+        Reply::ok("done"),
+    ])
+    .await;
+    let result =
+        execute(&executor(&mock.url, ProviderSpec::default()).with_jitter(Arc::new(Zero))).await;
+    assert_eq!(result, Ok("done".into()));
+    assert_eq!(mock.count(), 3);
+}
+
+// AC5 — attempts are limited
+
+#[tokio::test]
+async fn retries_stop_at_max_attempts() {
+    let mock = MockServer::start(vec![Reply::status(500)]).await;
+    let mut spec = node("a");
+    spec.budget.timeout_ms = 600_000;
+    let result = executor(&mock.url, ProviderSpec::default())
+        .with_jitter(Arc::new(Zero))
+        .execute(&spec, &HashMap::new(), &RunContext::default())
+        .await;
+    assert_eq!(mock.count(), 3);
+    assert_eq!(
+        result,
+        Err(NodeError::ProviderError(
+            "default: 3 attempts failed, last: HTTP 500".into()
+        ))
+    );
+}
+
+#[tokio::test]
+async fn max_attempts_is_configurable() {
+    let mock = MockServer::start(vec![Reply::status(500)]).await;
+    let spec = ProviderSpec {
+        max_attempts: Some(5),
+        ..ProviderSpec::default()
+    };
+    let result = execute(&executor(&mock.url, spec).with_jitter(Arc::new(Zero))).await;
+    assert_eq!(mock.count(), 5);
+    assert!(
+        matches!(&result, Err(NodeError::ProviderError(m)) if m.contains("5 attempts")),
+        "{result:?}"
+    );
+}
+
+// AC6 — backoff
+
+#[tokio::test(start_paused = true)]
+async fn backoff_is_bounded() {
+    let always_500 = || vec![fail(500)];
+    let zero = run_fake(
+        ProviderSpec::default(),
+        600_000,
+        Arc::new(Zero),
+        always_500(),
+    )
+    .await;
+    assert_eq!(zero.waits(), [Duration::ZERO, Duration::ZERO]);
+
+    let full = run_fake(
+        ProviderSpec::default(),
+        600_000,
+        Arc::new(Full),
+        always_500(),
+    )
+    .await;
+    assert_eq!(full.waits(), [ms(500), secs(1)]);
+
+    let ten = ProviderSpec {
+        max_attempts: Some(10),
+        ..ProviderSpec::default()
+    };
+    let full = run_fake(ten, 600_000, Arc::new(Full), always_500()).await;
+    let expected: Vec<Duration> = [500, 1000, 2000, 4000, 8000, 8000, 8000, 8000, 8000]
+        .map(ms)
+        .into();
+    assert_eq!(full.waits(), expected);
+    assert!(full.waits().iter().all(|w| *w <= secs(8)));
+
+    let custom = ProviderSpec {
+        max_attempts: Some(5),
+        backoff_base_ms: Some(100),
+        backoff_max_ms: Some(300),
+        ..ProviderSpec::default()
+    };
+    let full = run_fake(custom, 600_000, Arc::new(Full), always_500()).await;
+    assert_eq!(full.waits(), [100, 200, 300, 300].map(ms));
+}
+
+// AC7 — `Retry-After`
+
+#[tokio::test(start_paused = true)]
+async fn retry_after_on_429_and_503() {
+    for status in [429, 503] {
+        let outcome = run_fake(
+            ProviderSpec::default(),
+            60_000,
+            Arc::new(Zero),
+            vec![
+                Fake::Status(Duration::ZERO, status, vec![("retry-after", "12")], ""),
+                Fake::Ok(Duration::ZERO, "done".into()),
+            ],
+        )
+        .await;
+        assert!(
+            outcome.result.is_ok(),
+            "{status}: {:?}",
+            outcome.result.err()
+        );
+        // Longer than the 8 s backoff cap.
+        assert_eq!(outcome.waits(), [secs(12)], "{status}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_after_ignored_on_other_status() {
+    let outcome = run_fake(
+        ProviderSpec::default(),
+        60_000,
+        Arc::new(Full),
+        vec![
+            Fake::Status(Duration::ZERO, 500, vec![("retry-after", "1")], ""),
+            Fake::Ok(Duration::ZERO, "done".into()),
+        ],
+    )
+    .await;
+    assert!(outcome.result.is_ok());
+    assert_eq!(outcome.waits(), [ms(500)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_after_past_budget_fails_at_once() {
+    let outcome = run_fake(
+        ProviderSpec::default(),
+        55_000,
+        Arc::new(Zero),
+        vec![Fake::Status(
+            Duration::ZERO,
+            429,
+            vec![("retry-after", "3600")],
+            "",
+        )],
+    )
+    .await;
+    assert_eq!(
+        outcome.node_error().to_string(),
+        "provider error: default: 429, Retry-After 3600 s exceeds remaining budget 55 s"
+    );
+    assert_eq!(outcome.ended, Duration::ZERO);
+    assert_eq!(outcome.sent.len(), 1);
+}
+
+// AC8 — one time budget per node
+
+#[tokio::test(start_paused = true)]
+async fn retries_respect_the_node_time_budget() {
+    // The first backoff (500 ms) would end at 600 ms, past the deadline.
+    let slow = run_fake(
+        ProviderSpec::default(),
+        500,
+        Arc::new(Full),
+        vec![Fake::Status(ms(100), 503, vec![], "")],
+    )
+    .await;
+    assert_eq!(
+        slow.node_error(),
+        &NodeError::ProviderError(
+            "default: 1 attempt made, last: HTTP 503; backoff 0.5 s exceeds remaining budget 0.4 s"
+                .into()
+        )
+    );
+    assert_eq!(slow.ended, ms(100));
+    assert_eq!(slow.sent, [Duration::ZERO]);
+
+    let fast = run_fake(
+        ProviderSpec::default(),
+        500,
+        Arc::new(Zero),
+        vec![fail(503)],
+    )
+    .await;
+    assert_eq!(
+        fast.node_error(),
+        &NodeError::ProviderError("default: 3 attempts failed, last: HTTP 503".into())
+    );
+    assert_eq!(fast.ended, Duration::ZERO);
+    assert!(fast.sent.iter().all(|t| *t <= ms(500)));
+}
+
+// AC9 — per-attempt cap
+
+#[tokio::test(start_paused = true)]
+async fn hung_attempt_is_not_retried() {
+    let outcome = run_fake(
+        ProviderSpec::default(),
+        60_000,
+        Arc::new(Zero),
+        vec![Fake::Hang],
+    )
+    .await;
+    assert_eq!(
+        outcome.node_error(),
+        &NodeError::Timeout(
+            "no reply within 60000 ms on attempt 1; 1 attempt made on provider `default`".into()
+        )
+    );
+    assert_near(outcome.ended, secs(60));
+    assert_eq!(outcome.sent.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_healthy_response_is_not_cut() {
+    let outcome = run_fake(
+        ProviderSpec::default(),
+        60_000,
+        Arc::new(Zero),
+        vec![Fake::Ok(secs(45), "slow".into())],
+    )
+    .await;
+    let outputs = outcome.result.unwrap();
+    assert_eq!(outputs[0].output, "slow");
+    assert_eq!(outcome.ended, secs(45));
+}
+
+#[tokio::test(start_paused = true)]
+async fn attempt_timeout_ms_overrides_cap() {
+    let spec = ProviderSpec {
+        attempt_timeout_ms: Some(20_000),
+        ..ProviderSpec::default()
+    };
+    let outcome = run_fake(spec, 60_000, Arc::new(Zero), vec![Fake::Hang]).await;
+    assert_eq!(
+        outcome.node_error(),
+        &NodeError::Timeout(
+            "no reply within 20000 ms on attempt 1; 1 attempt made on provider `default`".into()
+        )
+    );
+    assert_near(outcome.ended, secs(20));
+    assert_eq!(outcome.sent.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn attempt_timeout_never_exceeds_budget() {
+    let spec = ProviderSpec {
+        attempt_timeout_ms: Some(45_000),
+        ..ProviderSpec::default()
+    };
+    let outcome = run_fake(spec, 30_000, Arc::new(Zero), vec![Fake::Hang]).await;
+    assert!(matches!(outcome.node_error(), NodeError::Timeout(_)));
+    assert_near(outcome.ended, secs(30));
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_cap_is_remaining_budget() {
+    // A 2 s backoff after a 503 at t = 10 s; the retry then hangs.
+    let spec = ProviderSpec {
+        backoff_base_ms: Some(2000),
+        ..ProviderSpec::default()
+    };
+    let outcome = run_fake(
+        spec,
+        60_000,
+        Arc::new(Full),
+        vec![Fake::Status(secs(10), 503, vec![], ""), Fake::Hang],
+    )
+    .await;
+    assert_eq!(outcome.sent, [Duration::ZERO, secs(12)]);
+    assert_eq!(
+        outcome.node_error(),
+        &NodeError::Timeout(
+            "no reply within 48000 ms on attempt 2; 2 attempts made on provider `default`".into()
+        )
+    );
+    assert_near(outcome.ended, secs(60));
 }

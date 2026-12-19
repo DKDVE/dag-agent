@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use rig::completion::FinishReason;
@@ -10,13 +11,13 @@ use rig::http_client::DynHttpClient;
 use rig::providers::openai::{OpenAI, OpenAIConfig};
 use rig::run::PromptError;
 use rig::AgentBuilder;
-use tokio::time::Instant;
 
 use crate::config::NodeSpec;
 use crate::engine::{self, NodeError, NodeExecutor};
 use crate::state::RunContext;
 
 use super::provider::Provider;
+use super::retry::{call_with_retries, FullJitter, Jitter, Retries, RetryObserver};
 
 /// User message for nodes without inputs, since providers require one.
 const NO_INPUTS_PROMPT: &str = "Complete the task described in your instructions.";
@@ -27,13 +28,19 @@ const MAX_DOCUMENT_CHARS: usize = 8000;
 /// Runs nodes against an OpenAI-compatible endpoint.
 ///
 /// The endpoint, API key variable and retry settings come from a
-/// [`Provider`]. The API key is read each time a node runs.
+/// [`Provider`]. The API key is read each time a node runs. Connection errors,
+/// 429 and 5xx replies are retried with backoff within the node's time
+/// budget.
 ///
 /// This executor calls the provider directly. It does not cache responses, so
 /// callers that need reproducible runs must put a cache in front of it.
 #[derive(Clone)]
 pub struct RigNodeExecutor {
     provider: Provider,
+    /// Picks the wait before each retry.
+    jitter: Arc<dyn Jitter>,
+    /// Told about each retry, if set.
+    observer: Option<Arc<dyn RetryObserver>>,
     /// Transport used instead of rig's shared reqwest client, if set.
     http: Option<DynHttpClient>,
 }
@@ -49,8 +56,22 @@ impl RigNodeExecutor {
     pub fn with_provider(provider: Provider) -> Self {
         Self {
             provider,
+            jitter: Arc::new(FullJitter),
+            observer: None,
             http: None,
         }
+    }
+
+    /// Uses `jitter` instead of [`FullJitter`] to pick backoff waits.
+    pub fn with_jitter(mut self, jitter: Arc<dyn Jitter>) -> Self {
+        self.jitter = jitter;
+        self
+    }
+
+    /// Tells `observer` about each retry as it happens.
+    pub fn with_retry_observer(mut self, observer: Arc<dyn RetryObserver>) -> Self {
+        self.observer = Some(observer);
+        self
     }
 
     /// Sends requests through `http` instead of rig's reqwest client, for
@@ -88,6 +109,7 @@ impl fmt::Debug for RigNodeExecutor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RigNodeExecutor")
             .field("provider", &self.provider)
+            .field("retry_observer", &self.observer.is_some())
             .field("custom_transport", &self.http.is_some())
             .finish()
     }
@@ -103,13 +125,14 @@ impl NodeExecutor for RigNodeExecutor {
     /// # Errors
     ///
     /// - [`NodeError::ProviderError`] if the provider is unsupported, the API
-    ///   key is missing, or the request fails.
+    ///   key is missing, the request fails for good, retries run out, or a
+    ///   wait before a retry would end past the node's deadline.
     /// - [`NodeError::ValidationError`] if the model name is empty, an input is
     ///   missing, or the node declares tools, which have no implementation yet.
     /// - [`NodeError::BudgetExhausted`] if the reply is cut off at
     ///   `budget.max_tokens` or the tool-call limit is reached.
-    /// - [`NodeError::Timeout`] if no reply arrives before the node's deadline
-    ///   ([`engine::deadline_for`]).
+    /// - [`NodeError::Timeout`] if an attempt gets no reply before its cap or
+    ///   the node's deadline ([`engine::deadline_for`]); it is not retried.
     async fn execute(
         &self,
         spec: &NodeSpec,
@@ -139,16 +162,18 @@ impl NodeExecutor for RigNodeExecutor {
             .default_max_turns(max_turns)
             .build();
 
-        let call = agent.prompt(prompt).run();
-        let started = Instant::now();
-        let deadline = engine::deadline_for(spec);
-        let response = tokio::time::timeout_at(deadline, call)
-            .await
-            .map_err(|_| {
-                let waited = deadline.saturating_duration_since(started).as_millis();
-                NodeError::Timeout(format!("no reply within {waited} ms"))
-            })?
-            .map_err(prompt_error)?;
+        let response = call_with_retries(
+            Retries {
+                provider: &self.provider,
+                deadline: engine::deadline_for(spec),
+                providers_left: 1,
+                jitter: self.jitter.as_ref(),
+                observer: self.observer.as_deref(),
+                node_id: &spec.id,
+            },
+            || agent.prompt(prompt.as_str()).run(),
+        )
+        .await?;
 
         let finish_reason = response
             .completion_calls()
@@ -236,16 +261,16 @@ pub(crate) fn format_inputs(
     Ok(sections.join("\n\n"))
 }
 
-/// Maps a failed rig run to a [`NodeError`].
-fn prompt_error(error: PromptError) -> NodeError {
+/// Maps a failed rig run that is not retried to a [`NodeError`].
+pub(super) fn prompt_error(error: &PromptError) -> NodeError {
     match error {
         PromptError::MaxTurns { .. } => NodeError::BudgetExhausted(error.to_string()),
         // rig reports a reply that hit the token limit before producing any text
         // only through this message.
         PromptError::Provider(ProviderError::Response(message))
-            if message == FinishReason::Length.no_answer_message() =>
+            if *message == FinishReason::Length.no_answer_message() =>
         {
-            NodeError::BudgetExhausted(message)
+            NodeError::BudgetExhausted(message.clone())
         }
         _ => NodeError::ProviderError(error.to_string()),
     }
@@ -329,7 +354,7 @@ mod tests {
     fn empty_truncated_reply_exhausts_budget() {
         let message = FinishReason::Length.no_answer_message();
         let error = PromptError::Provider(ProviderError::Response(message.clone()));
-        assert_eq!(prompt_error(error), NodeError::BudgetExhausted(message));
+        assert_eq!(prompt_error(&error), NodeError::BudgetExhausted(message));
     }
 
     #[test]
