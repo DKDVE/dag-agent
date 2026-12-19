@@ -1,6 +1,6 @@
 # 03 — Multi-provider failover
 
-**Status:** Ready to merge
+**Status:** Done
 **Backlog item:** 03 · **Depends on:** 01, 02 · **Must land before:** 06
 
 ## What
