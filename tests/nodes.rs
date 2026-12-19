@@ -145,8 +145,9 @@ async fn rig_rejects_tools_without_implementation() {
 
 #[tokio::test]
 async fn rig_reports_missing_api_key() {
-    // No other test reads this variable.
+    // No other test reads these variables.
     std::env::remove_var("FREELLMAPI_API_KEY");
+    std::env::remove_var("DAG_AGENT_API_KEY");
     let result = RigNodeExecutor::new()
         .execute(
             &node("openai:auto"),
@@ -157,7 +158,7 @@ async fn rig_reports_missing_api_key() {
     assert_eq!(
         result,
         Err(NodeError::ProviderError(
-            "environment variable FREELLMAPI_API_KEY is not set".into()
+            "environment variable DAG_AGENT_API_KEY is not set".into()
         ))
     );
 }

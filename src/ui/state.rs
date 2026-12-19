@@ -70,6 +70,8 @@ pub struct NodeRun {
     pub started: Option<Instant>,
     /// How long the node took, once it has finished.
     pub duration: Option<Duration>,
+    /// How many times the node's LLM call was retried in this run.
+    pub retries: u32,
 }
 
 impl NodeRun {
@@ -82,6 +84,7 @@ impl NodeRun {
             output: None,
             started: None,
             duration: None,
+            retries: 0,
         }
     }
 

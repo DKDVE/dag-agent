@@ -23,9 +23,14 @@ ratatui = "0.30"
 crossterm = "0.29"
 ascii-dag = "0.8"
 similar = "2"
+# Both already built for rig-core; direct use adds no crate.
+fastrand = "2.5"
+httpdate = "1.0"
 
 [dev-dependencies]
 proptest = "1"
+# Paused-clock tests; `full` does not include `test-util`.
+tokio = { version = "1.54", features = ["test-util"] }
 criterion = "0.5"
 tempfile = "3.27"
 

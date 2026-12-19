@@ -1,22 +1,23 @@
 //! A node executor that calls an OpenAI-compatible LLM endpoint through rig.
 
 use std::collections::HashMap;
-use std::env::{self, VarError};
-use std::time::Duration;
+use std::fmt;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use rig::completion::FinishReason;
 use rig::error::ProviderError;
+use rig::http_client::DynHttpClient;
 use rig::providers::openai::{OpenAI, OpenAIConfig};
 use rig::run::PromptError;
 use rig::AgentBuilder;
 
 use crate::config::NodeSpec;
-use crate::engine::{NodeError, NodeExecutor};
+use crate::engine::{self, NodeError, NodeExecutor};
 use crate::state::RunContext;
 
-const API_KEY_VAR: &str = "FREELLMAPI_API_KEY";
-const BASE_URL: &str = "http://localhost:3001/v1";
+use super::provider::Provider;
+use super::retry::{call_with_retries, redact_error, FullJitter, Jitter, Retries, RetryObserver};
 
 /// User message for nodes without inputs, since providers require one.
 const NO_INPUTS_PROMPT: &str = "Complete the task described in your instructions.";
@@ -24,19 +25,92 @@ const NO_INPUTS_PROMPT: &str = "Complete the task described in your instructions
 /// Longest part of a source document that is sent to a model, in characters.
 const MAX_DOCUMENT_CHARS: usize = 8000;
 
-/// Runs nodes against the local OpenAI-compatible endpoint.
+/// Runs nodes against an OpenAI-compatible endpoint.
 ///
-/// The API key is read from `FREELLMAPI_API_KEY` each time a node runs.
+/// The endpoint, API key variable and retry settings come from a
+/// [`Provider`]. The API key is read each time a node runs. Connection errors,
+/// 429 and 5xx replies are retried with backoff within the node's time
+/// budget.
 ///
 /// This executor calls the provider directly. It does not cache responses, so
 /// callers that need reproducible runs must put a cache in front of it.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct RigNodeExecutor;
+#[derive(Clone)]
+pub struct RigNodeExecutor {
+    provider: Provider,
+    /// Picks the wait before each retry.
+    jitter: Arc<dyn Jitter>,
+    /// Told about each retry, if set.
+    observer: Option<Arc<dyn RetryObserver>>,
+    /// Transport used instead of rig's shared reqwest client, if set.
+    http: Option<DynHttpClient>,
+}
 
 impl RigNodeExecutor {
-    /// Creates an executor.
+    /// Creates an executor for [`Provider::default`]: a pipeline without a
+    /// `[provider]` section, honouring `DAG_AGENT_BASE_URL`.
     pub fn new() -> Self {
-        Self
+        Self::with_provider(Provider::default())
+    }
+
+    /// Creates an executor that sends its requests to `provider`.
+    pub fn with_provider(provider: Provider) -> Self {
+        Self {
+            provider,
+            jitter: Arc::new(FullJitter),
+            observer: None,
+            http: None,
+        }
+    }
+
+    /// Uses `jitter` instead of [`FullJitter`] to pick backoff waits.
+    pub fn with_jitter(mut self, jitter: Arc<dyn Jitter>) -> Self {
+        self.jitter = jitter;
+        self
+    }
+
+    /// Tells `observer` about each retry as it happens.
+    pub fn with_retry_observer(mut self, observer: Arc<dyn RetryObserver>) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+
+    /// Sends requests through `http` instead of rig's reqwest client, for
+    /// example through a proxy or, in tests, a fake transport.
+    ///
+    /// This ties dag-agent's public API to rig's transport type.
+    pub fn with_http_client(mut self, http: DynHttpClient) -> Self {
+        self.http = Some(http);
+        self
+    }
+
+    /// Returns the provider this executor sends its requests to.
+    pub fn provider(&self) -> &Provider {
+        &self.provider
+    }
+
+    /// Builds the client for the provider's endpoint, with the API key `key`.
+    fn build_client(&self, key: &str) -> OpenAI {
+        let config = OpenAIConfig::new(key).with_base_url(self.provider.base_url());
+        match &self.http {
+            Some(http) => config.connect(http.clone()),
+            None => config.client(),
+        }
+    }
+}
+
+impl Default for RigNodeExecutor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for RigNodeExecutor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RigNodeExecutor")
+            .field("provider", &self.provider)
+            .field("retry_observer", &self.observer.is_some())
+            .field("custom_transport", &self.http.is_some())
+            .finish()
     }
 }
 
@@ -49,13 +123,17 @@ impl NodeExecutor for RigNodeExecutor {
     ///
     /// # Errors
     ///
-    /// - [`NodeError::ProviderError`] if the provider is unsupported, the API
-    ///   key is missing, or the request fails.
+    /// - [`NodeError::ProviderError`] if the provider is unsupported, the base
+    ///   URL is not `http://` or `https://`, the API key is missing, the
+    ///   request fails for good, retries run out, or a wait before a retry
+    ///   would end past the node's deadline. Every exact copy of the API key
+    ///   in an error message is replaced with `<redacted>`.
     /// - [`NodeError::ValidationError`] if the model name is empty, an input is
     ///   missing, or the node declares tools, which have no implementation yet.
     /// - [`NodeError::BudgetExhausted`] if the reply is cut off at
     ///   `budget.max_tokens` or the tool-call limit is reached.
-    /// - [`NodeError::Timeout`] if the call takes longer than `budget.timeout_ms`.
+    /// - [`NodeError::Timeout`] if an attempt gets no reply before its cap or
+    ///   the node's deadline ([`engine::deadline_for`]); it is not retried.
     async fn execute(
         &self,
         spec: &NodeSpec,
@@ -70,7 +148,27 @@ impl NodeExecutor for RigNodeExecutor {
             )));
         }
         let prompt = user_message(spec, inputs, ctx)?;
-        let client = build_client()?;
+        self.provider
+            .check()
+            .map_err(|error| NodeError::ProviderError(error.to_string()))?;
+        let key = self.provider.api_key(&|name| std::env::var(name))?;
+        // Provider replies are relayed in error messages, and some echo the key.
+        self.call(spec, model, prompt, &key)
+            .await
+            .map_err(|error| redact_error(error, &key))
+    }
+}
+
+impl RigNodeExecutor {
+    /// Makes the node's LLM call with `key`, retrying as configured.
+    async fn call(
+        &self,
+        spec: &NodeSpec,
+        model: &str,
+        prompt: String,
+        key: &str,
+    ) -> Result<String, NodeError> {
+        let client = self.build_client(key);
 
         let budget = &spec.budget;
         // One model call per round of tool calls, plus one for the final answer.
@@ -85,11 +183,19 @@ impl NodeExecutor for RigNodeExecutor {
             .default_max_turns(max_turns)
             .build();
 
-        let call = agent.prompt(prompt).run();
-        let response = tokio::time::timeout(Duration::from_millis(budget.timeout_ms), call)
-            .await
-            .map_err(|_| NodeError::Timeout(format!("no reply within {} ms", budget.timeout_ms)))?
-            .map_err(prompt_error)?;
+        let response = call_with_retries(
+            Retries {
+                provider: &self.provider,
+                deadline: engine::deadline_for(spec),
+                providers_left: 1,
+                jitter: self.jitter.as_ref(),
+                observer: self.observer.as_deref(),
+                node_id: &spec.id,
+                secret: key,
+            },
+            || agent.prompt(prompt.as_str()).run(),
+        )
+        .await?;
 
         let finish_reason = response
             .completion_calls()
@@ -119,22 +225,6 @@ pub fn parse_model(model: &str) -> Result<&str, NodeError> {
         return Err(NodeError::ValidationError("model name is empty".into()));
     }
     Ok(name)
-}
-
-/// Builds the client for [`BASE_URL`], with the API key from the environment.
-fn build_client() -> Result<OpenAI, NodeError> {
-    // `VarError`'s own message can contain the key, so it is not passed on.
-    let problem = match env::var(API_KEY_VAR) {
-        Ok(key) if !key.trim().is_empty() => {
-            return Ok(OpenAIConfig::new(key).with_base_url(BASE_URL).client());
-        }
-        Ok(_) => "is empty",
-        Err(VarError::NotPresent) => "is not set",
-        Err(VarError::NotUnicode(_)) => "is not valid Unicode",
-    };
-    Err(NodeError::ProviderError(format!(
-        "environment variable {API_KEY_VAR} {problem}"
-    )))
 }
 
 /// Returns the user message for a node: the source document and the task if the
@@ -193,16 +283,16 @@ pub(crate) fn format_inputs(
     Ok(sections.join("\n\n"))
 }
 
-/// Maps a failed rig run to a [`NodeError`].
-fn prompt_error(error: PromptError) -> NodeError {
+/// Maps a failed rig run that is not retried to a [`NodeError`].
+pub(super) fn prompt_error(error: &PromptError) -> NodeError {
     match error {
         PromptError::MaxTurns { .. } => NodeError::BudgetExhausted(error.to_string()),
         // rig reports a reply that hit the token limit before producing any text
         // only through this message.
         PromptError::Provider(ProviderError::Response(message))
-            if message == FinishReason::Length.no_answer_message() =>
+            if *message == FinishReason::Length.no_answer_message() =>
         {
-            NodeError::BudgetExhausted(message)
+            NodeError::BudgetExhausted(message.clone())
         }
         _ => NodeError::ProviderError(error.to_string()),
     }
@@ -286,7 +376,7 @@ mod tests {
     fn empty_truncated_reply_exhausts_budget() {
         let message = FinishReason::Length.no_answer_message();
         let error = PromptError::Provider(ProviderError::Response(message.clone()));
-        assert_eq!(prompt_error(error), NodeError::BudgetExhausted(message));
+        assert_eq!(prompt_error(&error), NodeError::BudgetExhausted(message));
     }
 
     #[test]

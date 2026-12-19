@@ -12,8 +12,42 @@ fn run<S: AsRef<OsStr>>(args: &[S]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_dag-agent"))
         .args(args)
         .env_remove("FREELLMAPI_API_KEY")
+        .env_remove("DAG_AGENT_API_KEY")
+        .env_remove("DAG_AGENT_BASE_URL")
         .output()
         .unwrap()
+}
+
+/// Runs a live pipeline in a temp dir with only `DAG_AGENT_API_KEY` among
+/// dag-agent's variables, if `key` is given.
+fn run_live(key: Option<&str>) -> Output {
+    // A port nothing listens on: it was free a moment ago.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .unwrap()
+        .port();
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("pipeline.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[[nodes]]\nid = \"a\"\nmodel = \"openai:auto\"\npreamble = \"p\"\n\n\
+             [provider]\nbase_url = \"http://127.0.0.1:{port}/v1\"\nmax_attempts = 1\n"
+        ),
+    )
+    .unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_dag-agent"));
+    command
+        .arg("--config")
+        .arg(&config)
+        .current_dir(dir.path())
+        .env_remove("FREELLMAPI_API_KEY")
+        .env_remove("DAG_AGENT_API_KEY")
+        .env_remove("DAG_AGENT_BASE_URL");
+    if let Some(key) = key {
+        command.env("DAG_AGENT_API_KEY", key);
+    }
+    command.output().unwrap()
 }
 
 fn stdout(output: &Output) -> &str {
@@ -218,4 +252,24 @@ fn input_document_selects_the_cached_response() {
     let stderr = stderr(&output);
     assert!(stderr.contains("could not read input document"), "{stderr}");
     assert!(stderr.contains("missing.txt"), "{stderr}");
+}
+
+#[test]
+fn new_key_passes_run_check() {
+    let output = run_live(Some("k"));
+    let stderr = stderr(&output);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("provider error"), "{stderr}");
+    assert!(!stderr.contains("not set"), "{stderr}");
+}
+
+#[test]
+fn missing_key_error_names_new_variable() {
+    let output = run_live(None);
+    let stderr = stderr(&output);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("DAG_AGENT_API_KEY not set. Export it to run live LLM calls."),
+        "{stderr}"
+    );
 }
