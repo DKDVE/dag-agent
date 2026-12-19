@@ -512,3 +512,207 @@ fn diff_ignores_unknown_fields() {
     assert_eq!(stdout(&extra), stdout(&plain));
     assert_eq!(stderr(&extra), "");
 }
+
+/// Returns `line` with `components[field]` set to `value`.
+fn with_component(mut line: Value, field: &str, value: impl Into<Value>) -> Value {
+    line["components"][field] = value.into();
+    line
+}
+
+/// `pipeline.toml` with `from` replaced by `to`.
+fn pipeline_with(from: &str, to: &str) -> String {
+    let toml = pipeline_toml();
+    assert!(toml.contains(from), "`{from}` not in pipeline.toml");
+    toml.replacen(from, to, 1)
+}
+
+const WRITER_PREAMBLE: &str = "You are a technical writer. Use the research to draft an article.";
+
+#[tokio::test]
+async fn preamble_change_is_reported_per_node() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = record(
+        dir.path(),
+        "old",
+        &pipeline_toml(),
+        &[
+            ("researcher", "notes\n"),
+            ("writer", "draft\n"),
+            ("critic", "critique\n"),
+        ],
+        None,
+    )
+    .await;
+    let new = record(
+        dir.path(),
+        "new",
+        &pipeline_with(
+            WRITER_PREAMBLE,
+            "You are a technical writer. Write a short article.",
+        ),
+        &[
+            ("researcher", "notes\n"),
+            ("writer", "draft two\n"),
+            ("critic", "critique two\n"),
+        ],
+        None,
+    )
+    .await;
+    let output = diff(&old, &new);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        "~ changed: writer\n    preamble changed\n\
+         --- writer (run 1)\n+++ writer (run 2)\n@@ -1 +1 @@\n-draft\n+draft two\n\
+         ~ changed: critic\n    input changed because upstream `writer` changed\n\
+         --- critic (run 1)\n+++ critic (run 2)\n@@ -1 +1 @@\n-critique\n+critique two\n"
+    );
+    assert_eq!(stderr(&output), "");
+}
+
+#[tokio::test]
+async fn each_component_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let base = record(dir, "base", &pipeline_toml(), &RESPONSES, None).await;
+
+    // model: only `writer` changes; its response, and so `critic`'s input, do not.
+    let model = pipeline_with(
+        "model = \"openai:auto\"\npreamble = \"You are a technical writer.",
+        "model = \"openai:other\"\npreamble = \"You are a technical writer.",
+    );
+    let model = record(dir, "model", &model, &RESPONSES, None).await;
+    let output = diff(&base, &model);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        "~ changed: writer\n    model: openai:auto → openai:other\n"
+    );
+
+    // max_tokens
+    let budget = pipeline_with(
+        "inputs = [\"researcher\"]\n",
+        "inputs = [\"researcher\"]\n\n[nodes.budget]\nmax_tokens = 1024\n",
+    );
+    let budget = record(dir, "budget", &budget, &RESPONSES, None).await;
+    let output = diff(&base, &budget);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        "~ changed: writer\n    max_tokens: 4096 → 1024\n"
+    );
+
+    // document: named on every node, after the upstream reason.
+    let paper = record(dir, "paper", &pipeline_toml(), &RESPONSES, Some("paper")).await;
+    let other = record(dir, "other", &pipeline_toml(), &RESPONSES, Some("other")).await;
+    let output = diff(&paper, &other);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(
+        text.starts_with("~ changed: researcher\n    document changed\n--- researcher (run 1)\n"),
+        "{text}"
+    );
+    assert!(
+        text.ends_with(
+            "~ changed: writer\n    input changed because upstream `researcher` changed\n    \
+             document changed\n~ changed: critic\n    document changed\n"
+        ),
+        "{text}"
+    );
+
+    // input, with identical upstream responses: no upstream reason.
+    let mut old = with_component(v1("k1", "writer", "w"), "input_hash", "a");
+    old["upstream"] = serde_json::json!({"researcher": "h"});
+    let new = with_component(v1("k2", "writer", "w"), "input_hash", "b");
+    let mut same_upstream = new.clone();
+    same_upstream["upstream"] = old["upstream"].clone();
+    for new in [same_upstream, new] {
+        let output = diff_lines(std::slice::from_ref(&old), &[new]);
+        assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+        assert_eq!(stdout(&output), "~ changed: writer\n    input changed\n");
+    }
+}
+
+#[test]
+fn key_change_with_matching_components_is_reason_unknown() {
+    let output = diff_lines(&[v1("k1", "n", "same\n")], &[v1("k2", "n", "same\n")]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "~ changed (reason unknown): n\n");
+    assert_eq!(stderr(&output), "");
+
+    let output = diff_lines(&[v1("k1", "n", "one\n")], &[v1("k2", "n", "two\n")]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        "~ changed (reason unknown): n\n--- n (run 1)\n+++ n (run 2)\n\
+         @@ -1 +1 @@\n-one\n+two\n"
+    );
+    assert_eq!(stderr(&output), "");
+}
+
+#[test]
+fn last_line_wins_across_versions() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let p1 = with_component(v1("k1", "writer", "w"), "preamble_hash", "p1");
+    let new = write_lines(
+        dir,
+        "new.jsonl",
+        &[with_component(
+            v1("k3", "writer", "w"),
+            "preamble_hash",
+            "p2",
+        )],
+    );
+
+    // Version 0 after version 1: matched by key, no reason.
+    let old = write_lines(dir, "v0_last.jsonl", &[p1.clone(), v0("k2", "writer", "w")]);
+    let output = diff(&old, &new);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "~ changed: writer\n");
+    assert_eq!(stderr(&output), note(&old));
+
+    // Version 1 after version 0: the reason is named; the note still names the file.
+    let old = write_lines(dir, "v1_last.jsonl", &[v0("k2", "writer", "w"), p1.clone()]);
+    let output = diff(&old, &new);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "~ changed: writer\n    preamble changed\n");
+    assert_eq!(stderr(&output), note(&old));
+
+    // Version 1 without components: no reason and no note.
+    let mut bare = p1;
+    bare.as_object_mut().unwrap().remove("components");
+    let old = write_lines(dir, "bare.jsonl", &[bare]);
+    let output = diff(&old, &new);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "~ changed: writer\n");
+    assert_eq!(stderr(&output), "");
+}
+
+#[test]
+fn mixed_file_falls_back_per_node() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = write_lines(
+        dir.path(),
+        "old.jsonl",
+        &[
+            v0("k1", "researcher", "r"),
+            with_component(v1("k2", "writer", "w"), "preamble_hash", "p1"),
+        ],
+    );
+    let new = write_lines(
+        dir.path(),
+        "new.jsonl",
+        &[
+            v1("k3", "researcher", "r"),
+            with_component(v1("k4", "writer", "w"), "preamble_hash", "p2"),
+        ],
+    );
+    let output = diff(&old, &new);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        "~ changed: researcher\n~ changed: writer\n    preamble changed\n"
+    );
+    assert_eq!(stderr(&output), note(&old));
+}

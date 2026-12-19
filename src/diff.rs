@@ -109,7 +109,18 @@ pub(crate) fn write_diff(writer: &mut impl Write, old: &Run, new: &Run) -> io::R
             continue;
         };
         if before.key != after.key {
-            writeln!(writer, "~ changed: {}", before.node_id)?;
+            match reasons(before, after) {
+                None => writeln!(writer, "~ changed: {}", before.node_id)?,
+                Some(reasons) if reasons.is_empty() => {
+                    writeln!(writer, "~ changed (reason unknown): {}", before.node_id)?;
+                }
+                Some(reasons) => {
+                    writeln!(writer, "~ changed: {}", before.node_id)?;
+                    for reason in reasons {
+                        writeln!(writer, "    {reason}")?;
+                    }
+                }
+            }
             differs = true;
         }
         if before.response != after.response {
@@ -124,6 +135,62 @@ pub(crate) fn write_diff(writer: &mut impl Write, old: &Run, new: &Run) -> io::R
         }
     }
     Ok(differs)
+}
+
+/// Returns why a node's key changed, in a fixed order, or `None` if either
+/// entry has no recorded components to compare (a version 0 line, or a
+/// version 1 line not written by dag-agent). An empty list means every
+/// recorded component matches, so the reason is unknown.
+fn reasons(before: &CacheEntry, after: &CacheEntry) -> Option<Vec<String>> {
+    if before.version == 0 || after.version == 0 {
+        return None;
+    }
+    let (old, new) = (before.components.as_ref()?, after.components.as_ref()?);
+    let mut reasons = Vec::new();
+    if old.model != new.model {
+        reasons.push(format!("model: {} → {}", old.model, new.model));
+    }
+    if old.max_tokens != new.max_tokens {
+        reasons.push(format!(
+            "max_tokens: {} → {}",
+            old.max_tokens, new.max_tokens
+        ));
+    }
+    if old.preamble_hash != new.preamble_hash {
+        reasons.push("preamble changed".to_owned());
+    }
+    if old.input_hash != new.input_hash {
+        reasons.push(input_reason(before, after));
+    }
+    if old.document_hash != new.document_hash {
+        reasons.push("document changed".to_owned());
+    }
+    Some(reasons)
+}
+
+/// Says why a node's input changed: because of the upstream nodes whose
+/// responses changed, if both entries name the same upstream nodes and at
+/// least one response differs; otherwise only that the input changed.
+fn input_reason(before: &CacheEntry, after: &CacheEntry) -> String {
+    let (Some(old), Some(new)) = (&before.upstream, &after.upstream) else {
+        return "input changed".to_owned();
+    };
+    if !old.keys().eq(new.keys()) {
+        return "input changed".to_owned();
+    }
+    let changed: Vec<String> = old
+        .iter()
+        .filter(|&(id, hash)| new.get(id) != Some(hash))
+        .map(|(id, _)| format!("`{id}`"))
+        .collect();
+    if changed.is_empty() {
+        "input changed".to_owned()
+    } else {
+        format!(
+            "input changed because upstream {} changed",
+            changed.join(", ")
+        )
+    }
 }
 
 /// Writes a unified diff of two responses of one node.
