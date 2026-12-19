@@ -123,15 +123,20 @@ fn status_color(status: NodeStatus) -> Color {
     }
 }
 
-/// Returns `<id>  <status>  <duration>`. The last two have a fixed width, so the
-/// graph keeps its shape while they change.
+/// Returns `<id>  <status>  <duration>`, followed by `  ↻<n>` once the node
+/// has been retried. Status and duration have a fixed width, so the graph
+/// keeps its shape while they change.
 fn node_label(node: &NodeRun) -> String {
     let duration = node.elapsed().map_or_else(|| "-".into(), format_duration);
-    format!(
+    let mut label = format!(
         "{}  {:<7}  {duration:>6}",
         node.node_id,
         node.status.label()
-    )
+    );
+    if node.retries > 0 {
+        label.push_str(&format!("  ↻{}", node.retries));
+    }
+    label
 }
 
 fn format_duration(duration: Duration) -> String {
@@ -175,7 +180,8 @@ fn draw_output(frame: &mut Frame, area: Rect, app: &mut App) {
     frame.render_widget(Paragraph::new(visible).block(block), area);
 }
 
-/// Returns the selected node's system prompt, input and output.
+/// Returns the selected node's system prompt, input and output, with its
+/// retry count above the output once it has been retried.
 fn node_text(spec: &NodeSpec, run: &NodeRun) -> Text<'static> {
     let heading = |text: &'static str| Line::from(text).style(Style::new().cyan().bold());
     let (output_heading, output) = match (run.status, &run.output) {
@@ -190,12 +196,18 @@ fn node_text(spec: &NodeSpec, run: &NodeRun) -> Text<'static> {
     for (title, body) in [
         ("System prompt", spec.agent.preamble.as_str()),
         ("Input", input),
-        (output_heading, output),
     ] {
         text.push_line(heading(title));
         text.extend(Text::raw(clean(body)));
         text.push_line("");
     }
+    if run.retries > 0 {
+        text.push_line(format!("Retries: {}", run.retries));
+        text.push_line("");
+    }
+    text.push_line(heading(output_heading));
+    text.extend(Text::raw(clean(output)));
+    text.push_line("");
     text
 }
 

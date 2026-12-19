@@ -5,6 +5,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use anyhow::{ensure, Context};
 use chrono::Utc;
@@ -12,7 +13,10 @@ use clap::{Parser, Subcommand};
 
 use dag_agent::config::{Dag, NodeSpec};
 use dag_agent::engine::{self, NodeOutput};
-use dag_agent::nodes::{KeyLookup, Provider, RigNodeExecutor, API_KEY_VAR, LEGACY_API_KEY_VAR};
+use dag_agent::nodes::{
+    KeyLookup, Provider, RetryEvent, RetryObserver, RigNodeExecutor, API_KEY_VAR,
+    LEGACY_API_KEY_VAR,
+};
 use dag_agent::planner::Planner;
 use dag_agent::replay::{CachedExecutor, ResponseCache};
 use dag_agent::state::RunContext;
@@ -145,12 +149,13 @@ async fn main() -> anyhow::Result<ExitCode> {
         eprintln!("cache: {}", cache_path.display());
     }
 
+    let mut llm = RigNodeExecutor::with_provider(provider);
+    if cli.verbose {
+        llm = llm.with_retry_observer(Arc::new(StderrRetries));
+    }
     // Live runs also go through the cache: that is what records the responses
     // a later `--replay` reads.
-    let executor = CachedExecutor::new(
-        Box::new(RigNodeExecutor::with_provider(provider)),
-        ResponseCache::new(cache_path),
-    );
+    let executor = CachedExecutor::new(Box::new(llm), ResponseCache::new(cache_path));
     let outputs = engine::execute(&layers, &executor, &context)
         .await
         .context("pipeline run failed")?;
@@ -238,6 +243,15 @@ fn write_plan(writer: &mut impl Write, layers: &[Vec<&NodeSpec>]) -> io::Result<
 fn default_cache_path(kind: &str) -> PathBuf {
     let timestamp = Utc::now().format("%Y%m%dT%H%M%S%3fZ");
     PathBuf::from(format!("runs/{kind}_{timestamp}.jsonl"))
+}
+
+/// Prints one line per retry to stderr, as it happens (`--verbose`).
+struct StderrRetries;
+
+impl RetryObserver for StderrRetries {
+    fn on_retry(&self, event: &RetryEvent) {
+        eprintln!("{event}");
+    }
 }
 
 /// Prints a deprecation warning if the API key comes from the old variable.

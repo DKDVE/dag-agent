@@ -1046,3 +1046,55 @@ async fn retry_cap_is_remaining_budget() {
     );
     assert_near(outcome.ended, secs(60));
 }
+
+// AC10 — visibility
+
+/// Runs a one-node pipeline against a mock answering `script`.
+async fn run_one_node(script: Vec<Reply>, flags: &[&str]) -> (Output, usize) {
+    let mock = MockServer::start(script).await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("pipeline.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[[nodes]]\nid = \"writer\"\nmodel = \"openai:auto\"\npreamble = \"p\"\n\n{}",
+            provider_section(&mock.url, "")
+        ),
+    )
+    .unwrap();
+    let mut args = vec!["--config", config.to_str().unwrap(), "--cache", "run.jsonl"];
+    args.extend_from_slice(flags);
+    let output = run_binary(dir.path(), &args, &[("DAG_AGENT_API_KEY", "k")]).await;
+    (output, mock.count())
+}
+
+#[tokio::test]
+async fn verbose_prints_one_line_per_retry() {
+    let (output, requests) = run_one_node(
+        vec![Reply::status(503), Reply::status(503), Reply::ok("done")],
+        &["--verbose"],
+    )
+    .await;
+    let stderr = stderr(&output);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(requests, 3);
+    let retries: Vec<&str> = stderr.lines().filter(|l| l.starts_with("retry:")).collect();
+    assert_eq!(retries.len(), 2, "{stderr}");
+    for (line, attempt) in retries.iter().zip(["attempt 2", "attempt 3"]) {
+        assert!(
+            line.contains("`writer`") && line.contains(attempt) && line.contains("HTTP 503"),
+            "{line}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn quiet_without_verbose() {
+    let (with_retries, requests) =
+        run_one_node(vec![Reply::status(503), Reply::ok("done")], &[]).await;
+    assert_eq!(requests, 2);
+    let (without, _) = run_one_node(vec![Reply::ok("done")], &[]).await;
+    assert!(with_retries.status.success() && without.status.success());
+    assert_eq!(stderr(&with_retries), stderr(&without));
+    assert_eq!(with_retries.stdout, without.stdout);
+}

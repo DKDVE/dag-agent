@@ -19,11 +19,11 @@ use crossterm::terminal::{enable_raw_mode, EnterAlternateScreen};
 use ratatui::backend::Backend;
 use ratatui::{DefaultTerminal, Terminal};
 use tokio::sync::mpsc::error::TryRecvError;
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use crate::config::{ConfigError, Dag};
 use crate::engine::{self, NodeExecutor};
-use crate::nodes::{Provider, RigNodeExecutor};
+use crate::nodes::{Provider, RetryEvent, RetryObserver, RigNodeExecutor};
 use crate::replay::ResponseCache;
 use crate::state::RunContext;
 use runner::Progress;
@@ -60,14 +60,17 @@ pub struct UiOptions {
 /// [`UiError::Terminal`] if the terminal cannot be used.
 pub fn run(options: UiOptions) -> Result<(), UiError> {
     let dag = Dag::from_toml(&options.config)?;
-    let live = RigNodeExecutor::with_provider(Provider::from_env(dag.provider.as_ref()));
+    let (sender, receiver) = mpsc::unbounded_channel();
+    let live = RigNodeExecutor::with_provider(Provider::from_env(dag.provider.as_ref()))
+        .with_retry_observer(Arc::new(ChannelRetries(sender)));
     let mut app = App::new(
         dag,
         options.config,
         ResponseCache::new(options.cache),
         Arc::new(live),
         options.context,
-    );
+    )
+    .with_retry_events(receiver);
     // Enters raw mode and the alternate screen, and restores both on a panic.
     let result = ratatui::try_init()
         .map_err(UiError::from)
@@ -122,6 +125,16 @@ where
     Ok(())
 }
 
+/// Forwards each retry to the UI.
+struct ChannelRetries(UnboundedSender<RetryEvent>);
+
+impl RetryObserver for ChannelRetries {
+    fn on_retry(&self, event: &RetryEvent) {
+        // Sending only fails once the UI has closed.
+        let _ = self.0.send(event.clone());
+    }
+}
+
 /// Hands the terminal to `$EDITOR` until it closes.
 ///
 /// The outer error means the terminal is unusable; the inner result describes
@@ -172,6 +185,8 @@ pub struct App {
     replay: bool,
     /// Reports from the run in progress.
     progress: Option<UnboundedReceiver<Progress>>,
+    /// Retries reported by the live executor.
+    retry_events: Option<UnboundedReceiver<RetryEvent>>,
     notice: Option<Notice>,
     /// Feedback shown in the status bar.
     message: String,
@@ -207,12 +222,21 @@ impl App {
             nodes,
             replay: false,
             progress: None,
+            retry_events: None,
             notice: None,
             message: String::new(),
             scroll: 0,
             page: 0,
             should_quit: false,
         }
+    }
+
+    /// Shows the retries reported on `events` on their nodes: the receiving
+    /// end of a channel fed by the live executor's
+    /// [`RetryObserver`](crate::nodes::RetryObserver).
+    pub fn with_retry_events(mut self, events: UnboundedReceiver<RetryEvent>) -> Self {
+        self.retry_events = Some(events);
+        self
     }
 
     /// Returns what the UI is currently doing.
@@ -351,11 +375,16 @@ impl App {
                 self.message = "Pipeline unchanged.".into();
             }
             Ok(dag) => {
+                let provider_changed = dag.provider != self.dag.provider;
                 self.nodes = pending_nodes(&dag);
                 self.dag = dag;
                 self.enter(Mode::Idle);
                 self.select(self.selected_node);
-                self.message = "Pipeline reloaded.".into();
+                self.message = if provider_changed {
+                    "Pipeline reloaded. Provider settings apply after restarting the TUI.".into()
+                } else {
+                    "Pipeline reloaded.".into()
+                };
             }
             Err(error) => {
                 self.enter(self.resting_mode());
@@ -370,6 +399,7 @@ impl App {
 
     /// Applies everything the run in progress has reported since the last call.
     fn poll_progress(&mut self) {
+        self.poll_retries();
         while let Some(receiver) = &mut self.progress {
             match receiver.try_recv() {
                 Ok(progress) => self.apply(progress),
@@ -404,6 +434,23 @@ impl App {
                 }
             }
             Progress::RunFinished(result) => self.finish_run(result),
+        }
+    }
+
+    /// Counts the retries reported since the last call, whatever the status
+    /// of their node: the last retry of a node can arrive after its result.
+    fn poll_retries(&mut self) {
+        let Some(receiver) = &mut self.retry_events else {
+            return;
+        };
+        let mut events = Vec::new();
+        while let Ok(event) = receiver.try_recv() {
+            events.push(event);
+        }
+        for event in events {
+            if let Some(node) = self.node_mut(&event.node_id) {
+                node.retries = node.retries.max(event.attempt.saturating_sub(1));
+            }
         }
     }
 
@@ -603,6 +650,103 @@ mod tests {
         );
         assert_eq!(app.nodes[0].output.as_deref(), Some("provider error: boom"));
         assert!(app.runs.is_empty());
+        Ok(())
+    }
+
+    fn retry(node_id: &str, attempt: u32) -> RetryEvent {
+        RetryEvent {
+            node_id: node_id.into(),
+            provider: "default".into(),
+            attempt,
+            max_attempts: 3,
+            reason: "HTTP 503".into(),
+            wait: Duration::from_millis(400),
+        }
+    }
+
+    /// Draws `app` on a test terminal and returns the screen.
+    fn screen(app: &mut App) -> Result<String, UiError> {
+        let Ok(mut terminal) = Terminal::new(ratatui::backend::TestBackend::new(140, 30));
+        step(&mut terminal, app, None)?;
+        Ok(terminal.backend().to_string())
+    }
+
+    #[test]
+    fn retry_count_is_shown() -> Result<(), UiError> {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let (_dir, app) = app()?;
+        let mut app = app.with_retry_events(receiver);
+        app.mode = Mode::Running;
+        app.apply(Progress::Started {
+            node_id: "researcher".into(),
+            prompt: "prompt".into(),
+        });
+        let before = screen(&mut app)?;
+        assert!(
+            !before.contains('↻') && !before.contains("Retries:"),
+            "{before}"
+        );
+
+        for attempt in [2, 3] {
+            let _ = sender.send(retry("researcher", attempt));
+        }
+        let shown = screen(&mut app)?;
+        assert_eq!(app.nodes[0].retries, 2);
+        assert!(shown.contains("↻2"), "{shown}");
+        assert!(shown.contains("Retries: 2"), "{shown}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retry_count_survives_late_events() -> Result<(), UiError> {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let (_dir, app) = app()?;
+        let mut app = app.with_retry_events(receiver);
+        app.mode = Mode::Running;
+        app.apply(Progress::Started {
+            node_id: "researcher".into(),
+            prompt: "prompt".into(),
+        });
+        app.apply(Progress::Finished {
+            node_id: "researcher".into(),
+            result: Err(NodeError::ProviderError("boom".into())),
+            duration: Duration::ZERO,
+        });
+        // The events arrive after the node has failed, and out of order.
+        for attempt in [3, 2] {
+            let _ = sender.send(retry("researcher", attempt));
+        }
+        app.poll_progress();
+        assert_eq!(app.nodes[0].status, NodeStatus::Failed);
+        assert_eq!(app.nodes[0].retries, 2);
+        assert!(screen(&mut app)?.contains("↻2"));
+
+        // A new run starts from zero.
+        app.mode = Mode::Done;
+        app.progress = None;
+        app.handle(Action::Run);
+        assert!(app.nodes.iter().all(|node| node.retries == 0));
+        finish(&mut app).await;
+        Ok(())
+    }
+
+    #[test]
+    fn provider_change_needs_a_restart() -> Result<(), UiError> {
+        let (dir, mut app) = app()?;
+        app.config = dir.path().join("pipeline.toml");
+        let pipeline = std::fs::read_to_string(PIPELINE)?;
+        std::fs::write(
+            &app.config,
+            format!("{pipeline}\n[provider]\nmax_attempts = 5\n"),
+        )?;
+        app.finish_editing(Ok(()));
+        assert_eq!(
+            app.message,
+            "Pipeline reloaded. Provider settings apply after restarting the TUI."
+        );
+        std::fs::write(&app.config, format!("{pipeline}\n[provider]\nmax_attempts = 5\n[[nodes]]\nid = \"x\"\nmodel = \"openai:auto\"\npreamble = \"p\"\n"))?;
+        app.finish_editing(Ok(()));
+        assert_eq!(app.message, "Pipeline reloaded.");
         Ok(())
     }
 
