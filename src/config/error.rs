@@ -69,4 +69,19 @@ pub enum ConfigError {
         /// Node IDs along the cycle in data-flow order; first and last are equal.
         path: Vec<String>,
     },
+
+    /// A `[provider]` setting is out of range.
+    #[error("provider `{provider}`: {reason}")]
+    InvalidProvider {
+        /// Name of the provider; `default` for the `[provider]` section.
+        provider: String,
+        /// What is wrong with the setting.
+        reason: String,
+    },
+
+    /// A generated pipeline sets `[provider]`, which only a person may add.
+    #[error(
+        "generated pipelines may not set [provider]; add the [provider] section to the saved file by hand"
+    )]
+    GeneratedProvider,
 }

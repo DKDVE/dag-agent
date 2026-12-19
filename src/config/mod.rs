@@ -15,6 +15,105 @@ pub use error::ConfigError;
 pub struct Dag {
     /// Nodes in the order they are declared in the config file.
     pub nodes: Vec<NodeSpec>,
+    /// The `[provider]` section: endpoint, API key variable and retry
+    /// settings of the single provider, named `default`. Absent means every
+    /// setting takes its default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<ProviderSpec>,
+}
+
+/// Settings of an LLM provider, from the `[provider]` section of a pipeline.
+///
+/// Every field is optional; [`Provider`](crate::nodes::Provider) applies the
+/// defaults. None of these settings is part of a response's cache key.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderSpec {
+    /// Base URL of the OpenAI-compatible endpoint (default
+    /// `http://localhost:3001/v1`). The `DAG_AGENT_BASE_URL` environment
+    /// variable takes precedence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    /// Name of the environment variable holding the API key (default
+    /// `DAG_AGENT_API_KEY`). Its value is sent to `base_url` as a bearer token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+    /// Attempts per node, the first included (default 3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_attempts: Option<u32>,
+    /// Backoff bound before the first retry, in milliseconds (default 500);
+    /// it doubles for each further retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backoff_base_ms: Option<u64>,
+    /// Largest backoff bound, in milliseconds (default 8000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backoff_max_ms: Option<u64>,
+    /// Longest time one attempt may take, in milliseconds. Without it, an
+    /// attempt may use the node's whole remaining time budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_timeout_ms: Option<u64>,
+}
+
+impl ProviderSpec {
+    /// Name of the provider that the `[provider]` section describes.
+    pub const DEFAULT_NAME: &'static str = "default";
+    /// Attempts per node when `max_attempts` is absent.
+    pub const DEFAULT_MAX_ATTEMPTS: u32 = 3;
+    /// Backoff base when `backoff_base_ms` is absent.
+    pub const DEFAULT_BACKOFF_BASE_MS: u64 = 500;
+    /// Backoff cap when `backoff_max_ms` is absent.
+    pub const DEFAULT_BACKOFF_MAX_MS: u64 = 8000;
+    /// Largest value accepted for `backoff_max_ms` and `attempt_timeout_ms`:
+    /// one hour.
+    pub const MAX_DURATION_MS: u64 = 3_600_000;
+
+    /// Checks every field that is set.
+    fn validate(&self) -> Result<(), ConfigError> {
+        let invalid = |reason: String| ConfigError::InvalidProvider {
+            provider: Self::DEFAULT_NAME.into(),
+            reason,
+        };
+        if let Some(url) = &self.base_url {
+            if !(url.starts_with("http://") || url.starts_with("https://")) {
+                return Err(invalid(format!(
+                    "base_url must start with http:// or https://, got `{url}`"
+                )));
+            }
+        }
+        if self
+            .api_key_env
+            .as_ref()
+            .is_some_and(|name| name.trim().is_empty())
+        {
+            return Err(invalid("api_key_env must not be blank".into()));
+        }
+        if self.max_attempts == Some(0) {
+            return Err(invalid("max_attempts must be at least 1".into()));
+        }
+        let max = Self::MAX_DURATION_MS;
+        let backoff_max = self.backoff_max_ms.unwrap_or(Self::DEFAULT_BACKOFF_MAX_MS);
+        if backoff_max > max {
+            return Err(invalid(format!(
+                "backoff_max_ms must be at most {max}, got {backoff_max}"
+            )));
+        }
+        let backoff_base = self
+            .backoff_base_ms
+            .unwrap_or(Self::DEFAULT_BACKOFF_BASE_MS);
+        if backoff_base > backoff_max {
+            return Err(invalid(format!(
+                "backoff_base_ms ({backoff_base}) must not exceed backoff_max_ms ({backoff_max})"
+            )));
+        }
+        if let Some(timeout) = self.attempt_timeout_ms {
+            if !(1..=max).contains(&timeout) {
+                return Err(invalid(format!(
+                    "attempt_timeout_ms must be between 1 and {max}, got {timeout}"
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A single node in the pipeline.
@@ -99,8 +198,8 @@ impl Dag {
     ///
     /// Returns a [`ConfigError`] if the file cannot be read or parsed, if two
     /// nodes share an ID, if a model is not of the form `openai:<model-name>`,
-    /// if an input names a node that does not exist, or if the inputs form a
-    /// cycle.
+    /// if an input names a node that does not exist, if the inputs form a
+    /// cycle, or if a `[provider]` setting is out of range.
     pub fn from_toml(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
         let path = path.as_ref();
         let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
@@ -121,6 +220,9 @@ impl Dag {
     }
 
     fn validate(&self) -> Result<(), ConfigError> {
+        if let Some(provider) = &self.provider {
+            provider.validate()?;
+        }
         let mut by_id = HashMap::with_capacity(self.nodes.len());
         for node in &self.nodes {
             if by_id.insert(node.id.as_str(), node).is_some() {
@@ -344,6 +446,80 @@ mod tests {
     fn rejects_duplicate_id() {
         let result = load(&[("a", &[]), ("a", &[])]);
         assert_eq!(message(result), "duplicate node ID `a`");
+    }
+
+    /// Parses one node followed by `section`.
+    fn with_section(section: &str) -> Result<Dag, ConfigError> {
+        parse(&format!(
+            "[[nodes]]\nid = \"a\"\nmodel = \"openai:auto\"\npreamble = \"p\"\n\n{section}"
+        ))
+    }
+
+    #[test]
+    fn provider_section() -> Result<(), ConfigError> {
+        assert_eq!(with_section("")?.provider, None);
+        assert_eq!(Dag::from_toml(PIPELINE)?.provider, None);
+        assert_eq!(
+            with_section("[provider]\n")?.provider,
+            Some(ProviderSpec::default())
+        );
+
+        let full = with_section(
+            "[provider]\nbase_url = \"https://example.com/v1\"\napi_key_env = \"MY_KEY\"\n\
+             max_attempts = 5\nbackoff_base_ms = 100\nbackoff_max_ms = 3600000\n\
+             attempt_timeout_ms = 20000\n",
+        )?;
+        assert_eq!(
+            full.provider,
+            Some(ProviderSpec {
+                base_url: Some("https://example.com/v1".into()),
+                api_key_env: Some("MY_KEY".into()),
+                max_attempts: Some(5),
+                backoff_base_ms: Some(100),
+                backoff_max_ms: Some(3_600_000),
+                attempt_timeout_ms: Some(20_000),
+            })
+        );
+
+        assert!(matches!(
+            with_section("[provider]\napi_key = \"secret\"\n"),
+            Err(ConfigError::Parse { .. })
+        ));
+
+        for (setting, reason) in [
+            (
+                "base_url = \"ftp://x\"",
+                "base_url must start with http:// or https://, got `ftp://x`",
+            ),
+            ("api_key_env = \" \"", "api_key_env must not be blank"),
+            ("max_attempts = 0", "max_attempts must be at least 1"),
+            (
+                "backoff_max_ms = 3600001",
+                "backoff_max_ms must be at most 3600000, got 3600001",
+            ),
+            (
+                "backoff_base_ms = 9000",
+                "backoff_base_ms (9000) must not exceed backoff_max_ms (8000)",
+            ),
+            (
+                "attempt_timeout_ms = 0",
+                "attempt_timeout_ms must be between 1 and 3600000, got 0",
+            ),
+            (
+                "attempt_timeout_ms = 3600001",
+                "attempt_timeout_ms must be between 1 and 3600000, got 3600001",
+            ),
+        ] {
+            let result = with_section(&format!("[provider]\n{setting}\n"));
+            assert!(
+                matches!(result, Err(ConfigError::InvalidProvider { .. })),
+                "{setting}"
+            );
+            assert_eq!(message(result), format!("provider `default`: {reason}"));
+        }
+        // The bounds themselves are accepted.
+        with_section("[provider]\nattempt_timeout_ms = 1\nbackoff_base_ms = 0\n")?;
+        Ok(())
     }
 
     #[test]
