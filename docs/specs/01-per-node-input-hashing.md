@@ -1,6 +1,6 @@
 # 01 — Per-node input hashing
 
-**Status:** Approved
+**Status:** Plan approved
 **Backlog item:** 01 · **Depends on:** none
 
 ## What
@@ -85,8 +85,163 @@ Recorded from the person's answers on 2026-12-18.
 
 ## Open questions
 
-1. (plan stage) The upstream reason in AC4: record upstream information in each cache line, or give `--diff` a pipeline? (Risks; the second also changes the CLI, since `--diff` conflicts with `--config` today.) It decides which branch of the Lightweight row applies.
+1. (plan stage) The upstream reason in AC4: record upstream information in each cache line, or give `--diff` a pipeline? (Risks; the second also changes the CLI, since `--diff` conflicts with `--config` today.) It decides which branch of the Lightweight row applies. **Answered 2026-12-19 (plan decision P1):** record it in each line.
 
 ## How
 
-_Left empty until Status is `Approved`._
+### Design
+
+**1. The cache line (`src/replay/mod.rs`).** `CacheEntry` becomes public, with `pub` fields, so `--diff` reads lines with the same type as the cache instead of its own copy (Risks: "the two must stay in step"). It is `#[non_exhaustive]`, so items 03 and 07 can add optional fields without breaking library users. Fields, in serialization order:
+
+| Field | Type | Serde | Why |
+|---|---|---|---|
+| `version` | `u32` | `#[serde(default)]`; skipped when serializing 0 | A line without it reads as 0 (Decision 01.2). |
+| `key`, `node_id`, `response`, `ts` | `String` | as today | Lookup and pairing are unchanged. |
+| `components` | `Option<KeyComponents>` | `default`, `skip_serializing_if = "Option::is_none"` | The five recorded components (AC2). `None` on version 0 lines. |
+| `upstream` | `Option<BTreeMap<String, String>>` | `default`, `skip_serializing_if = "Option::is_none"` | For each input node ID, the SHA-256 hex of the response it fed in (AC4, P1). `{}` for a node without inputs. A `BTreeMap` so the field serializes in one order. |
+
+`KeyComponents` (public, `#[non_exhaustive]`, `pub` fields): `input_hash: String` (SHA-256 hex of the `input` argument of `key`, i.e. `format_inputs`'s output, so a root node hashes the fixed prompt), `preamble_hash: String`, `document_hash: Option<String>` (the same `hex(sha256(document))` that already goes into the key, `src/replay/mod.rs:77-80`; serialized as `null` when there is no document, so all five fields are always present), `model: String` (`spec.agent.model`, the requested model), `max_tokens: u32`. No field for the node ID (Decision 01.7).
+
+`pub const FORMAT_VERSION: u32 = 1;`. Every new public item, field and enum variant gets a `///` doc comment. No `deny_unknown_fields` anywhere, so unknown fields are ignored (AC10); a unit test pins this.
+
+A version-1 line for `critic` in `pipeline.toml`:
+
+```json
+{"version":1,"key":"…","node_id":"critic","response":"…","ts":"…","components":{"input_hash":"…","preamble_hash":"…","document_hash":null,"model":"openai:auto","max_tokens":4096},"upstream":{"writer":"…"}}
+```
+
+**2. Parsing one line: `CacheEntry::from_json_line(line: &[u8]) -> Result<CacheEntry, LineError>`** (public). It parses the line as a `CacheEntry`; if that works and `version > FORMAT_VERSION`, it returns `LineError::Newer { found }`. If the parse fails, it parses the line once more as a private `VersionProbe { #[serde(default)] version: u32 }`, which ignores every other field: a version above `FORMAT_VERSION` gives `Newer`, anything else `LineError::Malformed(serde_json::Error)` with the first error. So a newer line is refused even when its other fields no longer fit this binary's types, and an ordinary line is parsed once. `LineError` is a new `thiserror` enum in `src/replay/error.rs`.
+
+New variant `ReplayError::NewerVersion { path: PathBuf, line: usize, found: u32, supported: u32 }`, displayed as:
+`` cache file `<path>` line <line> has format version <found>, but this dag-agent reads versions up to <supported>; upgrade dag-agent to read it ``.
+Both `get` and `--diff` build this one variant, so the message is the same everywhere (AC9). `From<ReplayError> for NodeError` maps `NewerVersion` to `NodeError::ValidationError(error.to_string())` (P4), and the other variants to `ProviderError`, as today. The whole `NewerVersion` message goes into the `ValidationError` unchanged, so what the user sees (`validation error: cache file … upgrade dag-agent to read it`) still holds all four facts and the upgrade advice; the AC9 tests check the final CLI stderr and TUI screen, after this mapping, not the `ReplayError` alone. The docs that would become wrong are updated: the `ReplayError` enum doc ("Reasons a response cannot be stored", `src/replay/error.rs:7`) and the `From` doc (`src/replay/error.rs:20-21`).
+
+**3. `ResponseCache::get(&self, key) -> Result<Option<String>, ReplayError>`** (Decision 01.12). An unreadable file is still a miss (`Ok(None)`), as today (`src/replay/mod.rs:89`). It splits the file into lines (line numbers from 1) and scans from the end, as today, parsing each line with `from_json_line` until it finds the key: `Newer` → `Err(NewerVersion)`, `Malformed` → skipped, as today. Once it has the match, it still checks every earlier line, but only with the cheap `VersionProbe` (which skips every other field; a line the probe cannot parse is skipped, as malformed lines are today), and returns `Err(NewerVersion)` for the first newer one it meets, so a newer line anywhere in the file fails the lookup (AC9). A miss has already parsed every line fully. The cost is CPU only, no extra I/O: today's worst case (`cache_lookup_1000/first`, every line parsed) is unchanged; the best case (`cache_lookup_1000/last`) now also probes the other 999 lines (P2). Version-1 lines are larger to parse than version 0 because of `components` and `upstream`; the existing synthetic benchmark uses version 0 lines (`benches/core.rs:140-145`), so step 7 adds `cache_lookup_1000_v1/{first,last}` over version 1 lines, keeping the existing IDs unchanged (item 05 refers to them).
+
+**3a. `ResponseCache::check_version(&self) -> Result<(), ReplayError>`** (public, P6). It reads the file (missing or unreadable: `Ok(())`, as `get` treats it as a miss), runs the `VersionProbe` over every line, and returns `Err(NewerVersion)` for the first newer one; lines the probe cannot parse are skipped. `get` uses the same private line-probing helper for the lines before its match, so the refusal rule is written once.
+
+**4. `ResponseCache::key_for(spec, inputs, ctx) -> Result<CacheKey, NodeError>`** (public, AC8, Decision 01.10). It calls `format_inputs(spec, inputs)?` (a missing input is a `ValidationError`, as today), then `Self::key(&spec.id, &input, &spec.agent.model, &spec.agent.preamble, spec.budget.max_tokens, ctx.document.as_deref())` with exactly today's arguments (AC1), and builds `KeyComponents` and `upstream` (for each ID in `spec.inputs`, the SHA-256 hex of `inputs[id]`). `CacheKey` (public, `#[non_exhaustive]`, `pub` fields): `key: String`, `node_id: String`, `components: KeyComponents`, `upstream: BTreeMap<String, String>`. `ResponseCache::key` stays as it is.
+
+**5. `ResponseCache::put(&self, key: CacheKey, response: &str)`** (by value: neither executor uses the key after `put`, so its strings move into the `CacheEntry` without a clone) replaces `put(key: &str, node_id: &str, response: &str)`. It writes `version: FORMAT_VERSION`, `components: Some(…)`, `upstream: Some(…)`. Since it is the only writer, no line without a version is written after this change (AC2). The write path (one `write_all` in `spawn_blocking`) is unchanged.
+
+**6. `CachedExecutor::execute` and the TUI's `RecordingExecutor::execute` (`src/ui/runner.rs:139-148`)** call `ResponseCache::key_for`, then `get(&key.key).await?` (the former only) and `put(key, &response)`. That removes both callers of `ResponseCache::key` outside `src/replay/` (AC8's grep). A newer line during a replay therefore fails the node's lookup with `ValidationError` before the inner executor runs: the CLI's `--replay` reaches it after `check_run_mode`, which skips the API-key check when the cache file exists (`src/main.rs:313-315`), so no API-key error or live call comes first, and the run exits 1 with the message in its error chain. The TUI's replay (`R`) shows the node as failed with the message in its output panel. A live TUI run (`r`) checks the file first (P6): `runner::spawn` gets a new argument, `check: Option<ResponseCache>`, which `App::start_run` sets for live runs only (the replay already refuses through `get`). The spawned task awaits `check_version()` before `engine::execute`; on `Err` it reports `Progress::RunFinished(Err(describe(&error)))` and returns, so no node starts, nothing is appended, and the status bar shows `Run failed: cache file … upgrade dag-agent to read it` (`finish_run`, `src/ui/mod.rs:409-433`). The check runs in the task, not in `start_run`, so the UI thread does no file I/O. The TUI reads the cache only through that replay; its `d` diff compares in-memory runs (`src/ui/widgets.rs:202`) and does not read cache files.
+
+**7. `--diff` moves to a binary-only module, `src/diff.rs`** (`mod diff;` in `src/main.rs`; not part of the library, so not public API for item 06, P5). `main` keeps the argument handling and the exit code. The `Response` struct (`src/main.rs:225-231`) is deleted.
+
+- `read_run(path) -> anyhow::Result<Run>`: reads the file (error as today), skips blank lines, and parses each line with `CacheEntry::from_json_line`. `Newer` → `ReplayError::NewerVersion` (same message as `get`); `Malformed` → today's `invalid cache entry at <path>:<line>` error. `Run { entries: Vec<CacheEntry>, has_old_format: bool }`: one entry per node ID, in the order of each node ID's first line, the last line of each node ID winning whatever its version (AC3); `has_old_format` is set by any version 0 line.
+- Both files are read before anything is printed, so a refused or malformed second file prints nothing on stdout. Then, for each distinct file whose `Run` has `has_old_format`, exactly one line on stderr, however many version 0 lines it holds (the two arguments count as one file when their paths, canonicalized with `fs::canonicalize`, are equal, as in `tests/cli.rs::diff_reports_malformed_line`): `` note: `<path>` has entries without a format version; their nodes are compared by cache key only `` (AC6).
+- Each node of the old run, in order, is compared with the new run's entry of the same node ID:
+
+| Case | stdout |
+|---|---|
+| Absent from the new run | `  removed: <id>`, as today |
+| Same key | unified diff if the responses differ, as today (no header line) |
+| Different key; either side is version 0, or is version 1 without `components` (not written by this binary; no note) | `~ changed: <id>`, then the unified diff if the responses differ |
+| Different key; both version 1; at least one reason | `~ changed: <id>`, one line per reason indented by four spaces, then the unified diff if the responses differ |
+| Different key; both version 1; no reason | `~ changed (reason unknown): <id>`, then the unified diff if the responses differ (Decision 01.13) |
+
+  then `+ added: <id>` for each node of the new run absent from the old one, as today. Any printed line means exit code 1. The unified diff is today's (`src/main.rs:278-285`, headers `<id> (run 1)` / `<id> (run 2)`).
+- Reasons, in this fixed order, each only when its component differs:
+  1. `model: <old> → <new>`
+  2. `max_tokens: <old> → <new>`
+  3. `preamble changed`
+  4. `input_hash`: if both `upstream` maps have the same node IDs and at least one hash differs, `` input changed because upstream `<id>` changed `` (several: `` upstream `<a>`, `<b>` changed ``, in `BTreeMap` order); otherwise `input changed` (this covers identical upstream responses, AC5, and an input added or removed).
+  5. `document changed` (including a document added or removed).
+
+  AC4's run then prints:
+
+  ```text
+  ~ changed: writer
+      preamble changed
+  --- writer (run 1)
+  +++ writer (run 2)
+  @@ … @@
+  ~ changed: critic
+      input changed because upstream `writer` changed
+  --- critic (run 1)
+  …
+  ```
+
+  For the existing `tests/cli.rs` inputs (all version 0, no node ID with two different keys) this gives byte-identical stdout (AC6, AC7); their stderr gains the note.
+
+**8. `README.md:87`** replaces the limitation paragraph with the new output (the example above) and the old-format note; the README's source layout lists `src/diff.rs`. (CLAUDE.md's Architecture list could name it too; a person edits CLAUDE.md.)
+
+**9. `benches/core.rs`** follows the `get` signature change (`?` / `.context(…)`); benchmark IDs are unchanged.
+
+### Files touched
+
+| File | Change |
+|---|---|
+| `src/replay/mod.rs` | `CacheEntry`, `KeyComponents`, `CacheKey`, `FORMAT_VERSION`, `from_json_line`, `key_for`; `get` and `put` signatures; `CachedExecutor`; unit tests |
+| `src/replay/error.rs` | `LineError`; `ReplayError::NewerVersion`; `NodeError` mapping |
+| `src/ui/runner.rs` | `RecordingExecutor` uses `key_for` and the new `put`; `spawn` takes `check` and runs `check_version` first (P6) |
+| `src/ui/mod.rs` | `start_run` passes the cache as `check` for live runs (P6) |
+| `src/main.rs` | `--diff` moves out; `mod diff;` |
+| `src/diff.rs` | new, binary-only |
+| `benches/core.rs` | `get` returns `Result`; new `cache_lookup_1000_v1` group (step 7) |
+| `tests/per_node_hashing.rs` | new |
+| `README.md` | `--diff` section |
+
+Not touched: `ci/`, `Cargo.toml`, `bench/` (the Python baselines read only `ci/baseline.jsonl`, which stays version 0), `tests/cli.rs` (AC7 needs its tests unchanged).
+
+**Public API changes:** `ResponseCache::get` returns `Result<Option<String>, ReplayError>`; `ResponseCache::put` takes `(CacheKey, &str)`; new `ResponseCache::key_for`, `ResponseCache::check_version`, `CacheKey`, `KeyComponents`, `CacheEntry` (with `from_json_line`), `LineError`, `FORMAT_VERSION`, `ReplayError::NewerVersion`. `ResponseCache::key` and `CachedExecutor::new` are unchanged. All new items get `///` doc comments.
+
+### Test plan
+
+`tests/per_node_hashing.rs` helpers: `record(toml, responses, document) -> PathBuf` writes a pipeline to a temp dir and runs `engine::execute` through `CachedExecutor` over `MockNodeExecutor` into a new cache file (library only, no network); `run(args)` runs the binary with `FREELLMAPI_API_KEY` removed, as `tests/cli.rs:11-17` does; `line(json)` writes hand-made lines.
+
+| AC | Tests |
+|---|---|
+| AC1 | `src/replay/mod.rs::tests::key_is_sha256_of_all_fields`, unchanged; the `/verify` replay step (debug build); and in step 7 AC1's exact command, `cargo run --release -- --config pipeline.toml --replay --cache ci/baseline.jsonl \| diff ci/expected.txt -` |
+| AC2 | `new_lines_carry_version_and_components`: records `pipeline.toml` with a document, reads each line as `serde_json::Value`, checks `version == 1`, exactly the five keys in `components` with hashes equal to SHA-256 of the known input, preamble and document, `model == "openai:auto"`, `max_tokens` an integer equal to the spec's, no node-ID hash. `old_format_lines_still_replay`: runs `--replay` on a copy of `ci/baseline.jsonl` and compares stdout with `ci/expected.txt` |
+| AC3 | `last_entry_per_node_id_wins` (two version 1 entries for `writer` in one file; only the last is compared); `last_line_wins_across_versions` (version 0 after version 1 for one node, and the reverse; the winning line's version decides between key matching and reasons; plus a version 1 line without `components`, printed as `~ changed: <id>` with no reason and no note); `src/diff.rs::tests::read_run_keeps_last_line_per_node`, a **proptest**: for any sequence of lines with random node IDs and versions 0/1, the entry kept for each node ID is its last line, entries are in order of first appearance, and `has_old_format` is true exactly when some line has version 0 |
+| AC4 | `preamble_change_is_reported_per_node`: two `record`s with only `writer`'s preamble changed and a mock whose `writer` response differs; checks the exact stdout above (one `~ changed: writer` line, one `~ changed: critic` line, no `removed`/`added`, nothing for `researcher`) and exit code 1 |
+| AC5 | `each_component_is_named`: one case each for `model` (`model: openai:auto → openai:other`), `max_tokens` (`max_tokens: 4096 → 1024`), document (`document changed` on every node), and `input` with identical upstream responses (hand-made version 1 lines whose `input_hash` differs and whose `upstream` maps are equal → `input changed`, no upstream reason) |
+| AC6 | `old_format_falls_back_to_key_matching` (one file wholly version 0 with several lines; both files version 0, same node, different keys → `~ changed: <id>` and the diff; stderr holds exactly one note per file and nothing else, also when the same file is passed twice; exit codes 0 and 1); `mixed_file_falls_back_per_node`; `key_change_with_matching_components_is_reason_unknown` (two hand-made version 1 lines, keys differ, components equal; responses equal and different; stderr empty; exit 1) |
+| AC7 | `tests/cli.rs::diff_prints_removed_and_added_nodes`, `diff_of_same_responses_is_empty`, `diff_prints_changed_response`, unchanged |
+| AC8 | the grep in AC8; `src/replay/mod.rs::tests::key_for_matches_key`, a **proptest** over arbitrary node IDs, inputs (0–3 upstream nodes with arbitrary text), model, preamble, `max_tokens` and optional document: `key_for(..).key == key(..)` with `format_inputs`'s output, `input_hash == sha256(format_inputs(..))`, `upstream` holds exactly `spec.inputs`. `cli_and_tui_write_same_components`: the same mock run once through `CachedExecutor` and once through the TUI (`App::new` + `step`, pressing `r`, as `tests/ui.rs` does); per node, `version`, `key`, `components` and `upstream` are equal |
+| AC9 | `src/replay/mod.rs::tests::get_refuses_newer_version` (a `"version":2` line before the matching entry; and a newer line whose other fields have wrong types); `newer_version_is_refused_by_replay` (`--replay` exits non-zero, no `FREELLMAPI_API_KEY` in stderr); `newer_version_is_refused_by_diff` (in either argument; stdout empty); `newer_version_is_refused_by_tui_replay` (`App` on a 400-column `TestBackend` so the message is not wrapped, press `R`, wait for the run to end). `newer_version_blocks_tui_live_run` (P6: `App` over a cache file holding a `"version":2` line, 400-column `TestBackend`, a counting executor; press `r`, wait for `Run failed`; the executor was called 0 times and the file's bytes are unchanged). `src/replay/mod.rs::tests::check_version_refuses_newer_line` (newer line anywhere; missing file is `Ok`). Each checks the path, `line <n>`, `version 2`, `up to 1` and `upgrade dag-agent` in what the user sees |
+| AC10 | `src/replay/mod.rs::tests::get_ignores_unknown_fields`; `diff_ignores_unknown_fields` (an extra `"tools_hash"` on both sides gives the same output as without it) |
+
+Also unit tests of `from_json_line` (version 0, version 1, newer, newer with broken fields, malformed). The existing `malformed_lines_are_skipped` and the other `get`/`put` tests are kept, ported to `Result` and the new `put`.
+
+### Cache format and determinism
+
+- The key is computed by the same function with the same arguments (AC1), and lookups still match only on it, so a replay returns the same responses as today. Every recorded value is derived from `spec`, `inputs` and `ctx`; `upstream` is a `BTreeMap`; only `ts` varies between runs, as today.
+- Old files: `ci/baseline.jsonl` and every file written before this change read as version 0 with no `components`; `get` matches them by key as today, so CI's replay and `tests/benchmarks.rs` pass without re-recording, and `ci/` is not edited.
+- New files read by an old binary: neither today's `CacheEntry` nor `--diff`'s `Response` denies unknown fields, so a binary built before this change still replays and diffs version 1 files by key.
+- Newer files read by this binary: refused (AC9). Later items stay at version 1 and add optional fields only (Decision 01.11).
+
+### Size and build time
+
+No new dependency; `Cargo.toml` is unchanged (`sha2`, `similar`, `serde_json` are already used), so no measurable build-time change is expected. The binary gains the reason logic and two serde types; expected growth is a few KiB, under 20 KiB stripped; the stripped release size before and after (`ls -l` of a stripped `target/release/dag-agent`) goes in the Ready-to-merge commit message, as do `cache_lookup_1000/{first,last}` before and after (P2).
+
+### Steps (one commit each)
+
+1. Line format and refusal: `KeyComponents`; `CacheEntry` public with `version`, `components`, `upstream`; `FORMAT_VERSION`; `LineError`; `from_json_line`; `ReplayError::NewerVersion` and its `NodeError` mapping; `get` returns `Result` and checks every line; `CachedExecutor` and `benches/core.rs` follow. `put` keeps its old signature in this commit and writes no `version` field (`skip_serializing_if` when it is 0) and no `components` or `upstream`, so its lines are today's lines and no version 1 line without components is ever written. Tests first: `from_json_line` cases, `get_refuses_newer_version`, `get_ignores_unknown_fields`. (AC9 for `get`, AC10 for `get`)
+2. `key_for`, `CacheKey`, the new `put`; `CachedExecutor` and `RecordingExecutor` use them. Tests first: `key_for_matches_key`, `new_lines_carry_version_and_components`, `old_format_lines_still_replay`, `cli_and_tui_write_same_components`, `newer_version_is_refused_by_replay`, `newer_version_is_refused_by_tui_replay`, `check_version_refuses_newer_line`, `newer_version_blocks_tui_live_run`; then `check_version`, the `spawn` argument and `start_run`. (AC1, AC2, AC8, AC9, P6)
+3. Move `--diff` into `src/diff.rs` with no change in behaviour; `tests/cli.rs` passes unchanged. (refactor)
+4. `--diff` reads with `from_json_line`, pairs by node ID, prints the notes, and falls back to key matching for version 0. Version 1 pairs with different keys print `~ changed: <id>` with no reasons in this commit. Tests first: `last_entry_per_node_id_wins`, `read_run_keeps_last_line_per_node`, `old_format_falls_back_to_key_matching`, `newer_version_is_refused_by_diff`, `diff_ignores_unknown_fields`. (AC3 first half, AC6 old-format cases, AC7, AC9, AC10)
+5. Reasons for version 1 pairs. Tests first: `preamble_change_is_reported_per_node`, `each_component_is_named`, `key_change_with_matching_components_is_reason_unknown`, and the two tests that need reasons to tell the versions apart: `last_line_wins_across_versions`, `mixed_file_falls_back_per_node`. (AC3 second half, AC4, AC5, AC6 mixed-file and version 1 cases)
+6. `README.md` `--diff` section.
+7. `cache_lookup_1000_v1` benchmarks; `/verify`; AC1's exact `--release` command; fill the Benchmarks table below (P2) and record binary size before and after; rust-reviewer on `git diff master...HEAD`; tick the ACs; `Ready to merge`.
+
+### Benchmarks (P2)
+
+Item 00's cache-lookup benchmarks on the 1,000-line synthetic cache, median of `cargo bench --bench core -- cache_lookup_1000` on the same machine, `master` before and the feature branch after. Filled in at step 7.
+
+| Benchmark | Position | Before (`master`) | After |
+|---|---|---|---|
+| `cache_lookup_1000/last` | best (match on the last line) | _step 7_ | _step 7_ |
+| `cache_lookup_1000/first` | worst (match on the first line) | _step 7_ | _step 7_ |
+
+### Plan decisions (settled by the person, 2026-12-19)
+
+P1–P5 were approved as written below; P6 was changed by the person and is recorded in its changed form.
+
+- **P1 (answers Open question 1):** record upstream response hashes in each line rather than giving `--diff` a pipeline. It needs no CLI change (no clash with `--config`), and it describes the inputs the node actually received, even if the pipeline file changed between the two runs. Cost: the first branch of the Lightweight row, one `"<id>":"<64 hex>"` pair (about 70 bytes plus the ID) per input per line. If approved, the Lightweight row is reduced to that branch when the ACs are ticked.
+- **P2 (Faster row):** AC9 forces `get` to look at every line: after the match, the earlier lines get the version-only probe, so `cache_lookup_1000/last` costs more than today, though less than `/first` (full parse of every line, unchanged). The spec's Faster row says 0 and "no extra I/O"; the I/O claim holds, the CPU claim does not for the best case. Keep 0, since a replay of `pipeline.toml` reads 3 lines. **Settled:** record the item 00 cache-lookup benchmarks (best and worst position, 1,000-line file) before and after in the Benchmarks table above.
+- **P3 (output format):** the `~ changed: <id>` line, indented reasons and `~ changed (reason unknown): <id>` shown in Design 7. The tests pin these strings.
+- **P4 (error kind):** a newer cache line fails the node with `NodeError::ValidationError`, not `ProviderError` as other cache errors do: it is a problem with the input file, not a provider failure. (Item 02's retries sit inside the executor that `CachedExecutor` wraps, `docs/specs/02-provider-config-retries.md:59`, so neither variant would be retried.) **Settled:** the `ValidationError` message must still contain everything AC9 requires: file, line, version found, version supported and "upgrade dag-agent" (Design 2).
+- **P5 (module):** `--diff` code lives in a binary-only `src/diff.rs`, not the library, so it adds no public API for item 06.
+- **P6 (live TUI runs check first, changed by the person):** a live TUI run (`r`) checks its cache file before writing. If the file holds a line with a newer format version, the run refuses to start, with the same error as AC9: no node runs and nothing is appended (Design 3a and 6; test `newer_version_blocks_tui_live_run`). The CLI's live run needs no change, since it already refuses any existing cache file (`src/main.rs:316-320`). This extends AC9's refusal from readers to the TUI's writer; the ACs themselves are unchanged.
