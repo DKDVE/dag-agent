@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use crate::config::NodeSpec;
-use crate::engine::{self, EngineError, NodeError, NodeExecutor};
+use crate::engine::{self, EngineError, NodeError, NodeExecutor, NodeResponse};
 use crate::nodes::user_message;
 use crate::replay::{CachedExecutor, ResponseCache};
 use crate::state::RunContext;
@@ -22,7 +22,7 @@ pub(super) enum Progress {
     /// A node returned. Nodes cancelled by their time limit never report this.
     Finished {
         node_id: String,
-        result: Result<String, NodeError>,
+        result: Result<NodeResponse, NodeError>,
         duration: Duration,
     },
     /// The run ended, with a message if it failed. Always the last report.
@@ -114,7 +114,7 @@ impl NodeExecutor for ProgressExecutor {
         spec: &NodeSpec,
         inputs: &HashMap<String, String>,
         ctx: &RunContext,
-    ) -> Result<String, NodeError> {
+    ) -> Result<NodeResponse, NodeError> {
         self.report(Progress::Started {
             node_id: spec.id.clone(),
             prompt: user_message(spec, inputs, ctx)?,
@@ -147,7 +147,7 @@ impl NodeExecutor for RecordingExecutor {
         spec: &NodeSpec,
         inputs: &HashMap<String, String>,
         ctx: &RunContext,
-    ) -> Result<String, NodeError> {
+    ) -> Result<NodeResponse, NodeError> {
         let key = ResponseCache::key_for(spec, inputs, ctx)?;
         let response = self.inner.execute(spec, inputs, ctx).await?;
         self.cache.put(key, &response).await?;
@@ -166,7 +166,7 @@ impl NodeExecutor for OfflineExecutor {
         _spec: &NodeSpec,
         _inputs: &HashMap<String, String>,
         _ctx: &RunContext,
-    ) -> Result<String, NodeError> {
+    ) -> Result<NodeResponse, NodeError> {
         Err(NodeError::ProviderError(
             "no cached response for this input. Press r to run it live.".into(),
         ))

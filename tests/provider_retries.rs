@@ -319,7 +319,8 @@ async fn in_process_executor_uses_configured_endpoint() {
     let mock = MockServer::start(vec![Reply::ok("hello")]).await;
     let result = executor(&mock.url, ProviderSpec::default())
         .execute(&node("a"), &HashMap::new(), &RunContext::default())
-        .await;
+        .await
+        .map(|response| response.output);
     assert_eq!(result, Ok("hello".into()));
     let requests = mock.requests();
     assert_eq!(requests.len(), 1);
@@ -426,6 +427,7 @@ async fn execute(executor: &RigNodeExecutor) -> Result<String, NodeError> {
     executor
         .execute(&node("a"), &HashMap::new(), &RunContext::default())
         .await
+        .map(|response| response.output)
 }
 
 // Both doubles behave alike

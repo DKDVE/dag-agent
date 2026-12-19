@@ -90,7 +90,7 @@ impl Planner {
             .executor
             .execute(&spec, &inputs, &RunContext::default())
             .await?;
-        Ok(extract_toml(&response))
+        Ok(extract_toml(&response.output))
     }
 
     /// Parses generated TOML and applies the same checks as [`Dag::from_toml`].

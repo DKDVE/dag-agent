@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::config::NodeSpec;
-use crate::engine::{NodeError, NodeExecutor};
+use crate::engine::{NodeError, NodeExecutor, NodeResponse, ServedBy};
 use crate::nodes::format_inputs;
 use crate::state::RunContext;
 
@@ -51,6 +51,11 @@ pub struct CacheEntry {
     /// lines.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream: Option<BTreeMap<String, String>>,
+    /// The provider and model that served the response, for people and
+    /// `--diff`; never read by a lookup. `None` on lines written before item
+    /// 03 and for responses no provider served.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub served_by: Option<ServedBy>,
 }
 
 /// The parts of a cache key other than the node ID, as recorded in a line.
@@ -307,15 +312,16 @@ impl ResponseCache {
     /// Stores `response` under `key` by appending one line to the file, in
     /// format version [`FORMAT_VERSION`].
     ///
-    /// The node ID, the key's parts and the upstream hashes are recorded in the
-    /// line for readers of the file; lookups only use the key itself.
+    /// The node ID, the key's parts, the upstream hashes and who served the
+    /// response, if anyone, are recorded in the line for readers of the file;
+    /// lookups only use the key itself.
     ///
     /// # Errors
     ///
     /// Returns [`ReplayError::IoError`] if the file or its parent directories
     /// cannot be written, or [`ReplayError::JsonError`] if the entry cannot be
     /// serialized.
-    pub async fn put(&self, key: CacheKey, response: &str) -> Result<(), ReplayError> {
+    pub async fn put(&self, key: CacheKey, response: &NodeResponse) -> Result<(), ReplayError> {
         let CacheKey {
             key,
             node_id,
@@ -326,10 +332,11 @@ impl ResponseCache {
             version: FORMAT_VERSION,
             key,
             node_id,
-            response: response.to_owned(),
+            response: response.output.clone(),
             ts: Utc::now().to_rfc3339(),
             components: Some(components),
             upstream: Some(upstream),
+            served_by: response.served_by.clone(),
         })?;
         line.push(b'\n');
 
@@ -392,10 +399,11 @@ impl NodeExecutor for CachedExecutor {
         spec: &NodeSpec,
         inputs: &HashMap<String, String>,
         ctx: &RunContext,
-    ) -> Result<String, NodeError> {
+    ) -> Result<NodeResponse, NodeError> {
         let key = ResponseCache::key_for(spec, inputs, ctx)?;
         if let Some(cached) = self.cache.get(&key.key).await? {
-            return Ok(cached);
+            // Nothing was served live.
+            return Ok(NodeResponse::new(cached));
         }
         let response = self.inner.execute(spec, inputs, ctx).await?;
         self.cache.put(key, &response).await?;
@@ -495,7 +503,7 @@ mod tests {
         let (_dir, cache) = temp_cache()?;
         let key = test_key("key");
         let components = key.components.clone();
-        cache.put(key, "response").await?;
+        cache.put(key, &NodeResponse::new("response")).await?;
         let contents = std::fs::read(&cache.path)?;
         let line = contents.strip_suffix(b"\n").unwrap_or(&contents);
         let entry = CacheEntry::from_json_line(line).map_err(std::io::Error::other)?;
@@ -564,7 +572,9 @@ mod tests {
     async fn put_then_get_returns_response() -> Result<(), ReplayError> {
         let (_dir, cache) = temp_cache()?;
         let response = "line one\nline \"two\" — ü";
-        cache.put(test_key("key"), response).await?;
+        cache
+            .put(test_key("key"), &NodeResponse::new(response))
+            .await?;
         assert_eq!(cache.get("key").await?.as_deref(), Some(response));
         assert_eq!(cache.get("other").await?, None);
         Ok(())
@@ -573,8 +583,12 @@ mod tests {
     #[tokio::test]
     async fn latest_put_wins() -> Result<(), ReplayError> {
         let (_dir, cache) = temp_cache()?;
-        cache.put(test_key("key"), "old").await?;
-        cache.put(test_key("key"), "new").await?;
+        cache
+            .put(test_key("key"), &NodeResponse::new("old"))
+            .await?;
+        cache
+            .put(test_key("key"), &NodeResponse::new("new"))
+            .await?;
         assert_eq!(cache.get("key").await?.as_deref(), Some("new"));
         Ok(())
     }
@@ -582,7 +596,9 @@ mod tests {
     #[tokio::test]
     async fn malformed_lines_are_skipped() -> Result<(), ReplayError> {
         let (_dir, cache) = temp_cache()?;
-        cache.put(test_key("key"), "response").await?;
+        cache
+            .put(test_key("key"), &NodeResponse::new("response"))
+            .await?;
         let mut contents = std::fs::read(&cache.path)?;
         contents.extend(b"{\"key\":\"key\",\"resp\xff");
         std::fs::write(&cache.path, contents)?;
@@ -595,7 +611,8 @@ mod tests {
         let (_dir, cache) = temp_cache()?;
         let keys: Vec<String> = (0..50).map(|i| i.to_string()).collect();
         let response = "x".repeat(10_000);
-        let puts = keys.iter().map(|key| cache.put(test_key(key), &response));
+        let served = NodeResponse::new(response.as_str());
+        let puts = keys.iter().map(|key| cache.put(test_key(key), &served));
         futures::future::try_join_all(puts).await?;
         for key in &keys {
             assert_eq!(cache.get(key).await?.as_ref(), Some(&response));
@@ -746,11 +763,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn line_without_served_by_parses() -> Result<(), Box<dyn std::error::Error>> {
+        let line = br#"{"version":1,"key":"k","node_id":"n","response":"r","ts":"t","components":{"input_hash":"i","preamble_hash":"p","document_hash":null,"model":"m","max_tokens":7},"upstream":{}}"#;
+        let entry = CacheEntry::from_json_line(line)?;
+        assert_eq!(entry.served_by, None);
+
+        // `served_by` is written when there is one, and read back; `fallback`
+        // may be absent.
+        let (_dir, cache) = temp_cache()?;
+        let served = ServedBy::new("backup", "openai:small", true);
+        cache
+            .put(test_key("a"), &NodeResponse::served("r", served.clone()))
+            .await?;
+        cache.put(test_key("b"), &NodeResponse::new("r")).await?;
+        let text = std::fs::read_to_string(&cache.path)?;
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(
+            lines[0].ends_with(
+                r#","served_by":{"provider":"backup","model":"openai:small","fallback":true}}"#
+            ),
+            "{}",
+            lines[0]
+        );
+        assert!(!lines[1].contains("served_by"), "{}", lines[1]);
+        let read = CacheEntry::from_json_line(lines[0].as_bytes())?;
+        assert_eq!(read.served_by, Some(served));
+        let old = br#"{"version":1,"key":"k","node_id":"n","response":"r","ts":"t","served_by":{"provider":"p","model":"m"}}"#;
+        let old = CacheEntry::from_json_line(old)?;
+        assert_eq!(old.served_by, Some(ServedBy::new("p", "m", false)));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn put_reports_unwritable_path() -> Result<(), ReplayError> {
         let dir = tempfile::tempdir()?;
         // The path is a directory, so it cannot be opened for writing.
         let cache = ResponseCache::new(dir.path().to_path_buf());
-        let result = cache.put(test_key("key"), "response").await;
+        let result = cache
+            .put(test_key("key"), &NodeResponse::new("response"))
+            .await;
         assert!(matches!(result, Err(ReplayError::IoError(_))), "{result:?}");
         Ok(())
     }

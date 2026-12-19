@@ -429,9 +429,16 @@ impl App {
             } => {
                 if let Some(node) = self.node_mut(&node_id) {
                     node.duration = Some(duration);
-                    (node.status, node.output) = match result {
-                        Ok(output) => (NodeStatus::Done, Some(output)),
-                        Err(error) => (NodeStatus::Failed, Some(error.to_string())),
+                    (node.status, node.output, node.served_by) = match result {
+                        Ok(response) => {
+                            // Only a fallback is worth pointing out.
+                            let fallback = response
+                                .served_by
+                                .filter(|served_by| served_by.fallback)
+                                .map(|served_by| served_by.provider);
+                            (NodeStatus::Done, Some(response.output), fallback)
+                        }
+                        Err(error) => (NodeStatus::Failed, Some(error.to_string()), None),
                     };
                 }
             }

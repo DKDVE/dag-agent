@@ -206,3 +206,36 @@ async fn missing_fallback_key_is_reported_before_run() {
     );
     assert_eq!((primary.count(), backup.count()), (0, 0));
 }
+
+const PIPELINE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/pipeline.toml");
+
+/// The cache lines a run wrote to `run.jsonl` in `dir`, parsed as JSON.
+fn cache_lines(dir: &Path) -> Vec<serde_json::Value> {
+    let text = std::fs::read_to_string(dir.join("run.jsonl")).unwrap();
+    text.lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+// AC8 — the shorthand keeps working
+
+#[tokio::test]
+async fn shorthand_still_works() {
+    let mock = MockServer::start(vec![Reply::ok("answer")]).await;
+    let toml = format!(
+        "{}\n[provider]\nbase_url = \"{}\"\n",
+        std::fs::read_to_string(PIPELINE).unwrap(),
+        mock.url
+    );
+    let (output, dir) = run_live(&toml, &[], &[]).await;
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(mock.count(), 3);
+    let lines = cache_lines(dir.path());
+    assert_eq!(lines.len(), 3);
+    for line in &lines {
+        assert_eq!(
+            line["served_by"],
+            serde_json::json!({"provider": "default", "model": "openai:auto", "fallback": false})
+        );
+    }
+}

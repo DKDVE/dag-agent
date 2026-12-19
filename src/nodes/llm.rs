@@ -13,7 +13,7 @@ use rig::run::PromptError;
 use rig::AgentBuilder;
 
 use crate::config::NodeSpec;
-use crate::engine::{self, NodeError, NodeExecutor};
+use crate::engine::{self, NodeError, NodeExecutor, NodeResponse, ServedBy};
 use crate::state::RunContext;
 
 use super::provider::{Provider, ProviderSet};
@@ -152,7 +152,7 @@ impl NodeExecutor for RigNodeExecutor {
         spec: &NodeSpec,
         inputs: &HashMap<String, String>,
         ctx: &RunContext,
-    ) -> Result<String, NodeError> {
+    ) -> Result<NodeResponse, NodeError> {
         let model = parse_model(&spec.agent.model)?;
         if let Some(tool) = spec.agent.tools.first() {
             return Err(NodeError::ValidationError(format!(
@@ -167,9 +167,12 @@ impl NodeExecutor for RigNodeExecutor {
             .map_err(|error| NodeError::ProviderError(error.to_string()))?;
         let key = provider.api_key(&|name| std::env::var(name))?;
         // Provider replies are relayed in error messages, and some echo the key.
-        self.call(spec, provider, model, prompt, &key)
+        let output = self
+            .call(spec, provider, model, prompt, &key)
             .await
-            .map_err(|error| redact_error(error, &key))
+            .map_err(|error| redact_error(error, &key))?;
+        let served_by = ServedBy::new(provider.name(), spec.agent.model.as_str(), false);
+        Ok(NodeResponse::served(output, served_by))
     }
 }
 

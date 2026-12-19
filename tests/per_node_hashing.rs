@@ -12,7 +12,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use dag_agent::config::{Dag, NodeBudget, NodeSpec};
-use dag_agent::engine::{self, NodeError, NodeExecutor};
+use dag_agent::engine::{self, NodeError, NodeExecutor, NodeResponse};
 use dag_agent::nodes::MockNodeExecutor;
 use dag_agent::replay::{CachedExecutor, ResponseCache};
 use dag_agent::state::RunContext;
@@ -139,7 +139,7 @@ impl NodeExecutor for CountingExecutor {
         spec: &NodeSpec,
         inputs: &HashMap<String, String>,
         ctx: &RunContext,
-    ) -> Result<String, NodeError> {
+    ) -> Result<NodeResponse, NodeError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.inner.execute(spec, inputs, ctx).await
     }
