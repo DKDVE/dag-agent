@@ -1,6 +1,6 @@
 # 01 — Per-node input hashing
 
-**Status:** Plan in review
+**Status:** Plan approved
 **Backlog item:** 01 · **Depends on:** none
 
 ## What
