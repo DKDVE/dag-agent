@@ -1,173 +1,27 @@
 //! Tests of item 02: configurable provider, API key variables, retries and
 //! backoff.
 //!
-//! Two test doubles stand in for the provider. [`MockServer`] is a small HTTP
-//! server on a real socket, used in real time to count requests and see where
-//! they went, also by the binary. [`FakeTransport`] replaces rig's transport
-//! in-process and is used under a paused clock for every test that measures
-//! time.
+//! The test doubles, [`MockServer`] and [`FakeTransport`], are in
+//! `tests/common`.
 
-use std::collections::{HashMap, VecDeque};
-use std::future::Future;
+mod common;
+
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Output;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
-use rig::http_client::{
-    self, Bytes, DynHttpClient, HeaderMap, HeaderValue, HttpClientExt, LazyBody, MultipartForm,
-    Request as HttpRequest, Response, StatusCode, StreamingResponse,
-};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
+use rig::http_client::DynHttpClient;
 use tokio::time::Instant;
 
+use common::*;
 use dag_agent::config::{AgentSpec, NodeBudget, NodeSpec, ProviderSpec};
 use dag_agent::engine::{self, EngineError, NodeError, NodeExecutor, NodeOutput};
-use dag_agent::nodes::{
-    Jitter, Provider, RetryEvent, RetryObserver, RigNodeExecutor, DEFAULT_BASE_URL,
-};
+use dag_agent::nodes::{Jitter, Provider, RigNodeExecutor, DEFAULT_BASE_URL};
 use dag_agent::state::RunContext;
 
 const PIPELINE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/pipeline.toml");
-
-/// What the mock server does with one request.
-#[derive(Debug, Clone)]
-enum Reply {
-    /// A successful chat completion whose message is this text.
-    Ok(String),
-    /// A failure with this status, headers and body.
-    Status(u16, Vec<(&'static str, String)>, String),
-}
-
-impl Reply {
-    fn ok(text: &str) -> Self {
-        Self::Ok(text.to_owned())
-    }
-
-    fn status(code: u16) -> Self {
-        Self::Status(code, vec![], String::new())
-    }
-}
-
-/// Returns the body of a chat completion whose message is `text`.
-fn completion(text: &str) -> String {
-    serde_json::json!({
-        "id": "chatcmpl-test",
-        "object": "chat.completion",
-        "created": 0,
-        "model": "auto",
-        "choices": [{
-            "index": 0,
-            "message": { "role": "assistant", "content": text },
-            "finish_reason": "stop"
-        }],
-        "usage": { "prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2 }
-    })
-    .to_string()
-}
-
-/// One request the mock server received.
-#[derive(Debug, Clone)]
-struct Request {
-    path: String,
-    authorization: Option<String>,
-}
-
-/// An HTTP/1.1 server that answers from a script and records every request.
-///
-/// Each reply closes its connection, so a client never reuses a socket the
-/// server has closed, which would look like a spurious retry. Once the script
-/// is used up, its last reply is repeated.
-struct MockServer {
-    url: String,
-    requests: Arc<Mutex<Vec<Request>>>,
-}
-
-impl MockServer {
-    async fn start(script: Vec<Reply>) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/v1", listener.local_addr().unwrap());
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let script = Arc::new(Mutex::new(VecDeque::from(script)));
-        let recorded = Arc::clone(&requests);
-        tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                let (script, recorded) = (Arc::clone(&script), Arc::clone(&recorded));
-                tokio::spawn(serve(stream, script, recorded));
-            }
-        });
-        Self { url, requests }
-    }
-
-    fn requests(&self) -> Vec<Request> {
-        self.requests.lock().unwrap().clone()
-    }
-
-    fn count(&self) -> usize {
-        self.requests.lock().unwrap().len()
-    }
-}
-
-async fn serve(
-    stream: TcpStream,
-    script: Arc<Mutex<VecDeque<Reply>>>,
-    recorded: Arc<Mutex<Vec<Request>>>,
-) {
-    let mut stream = BufReader::new(stream);
-    let mut line = String::new();
-    if stream.read_line(&mut line).await.unwrap_or(0) == 0 {
-        return;
-    }
-    let path = line.split_whitespace().nth(1).unwrap_or("").to_owned();
-    let mut headers = HashMap::new();
-    loop {
-        line.clear();
-        if stream.read_line(&mut line).await.unwrap_or(0) == 0 {
-            return;
-        }
-        let Some((name, value)) = line.trim_end().split_once(':') else {
-            break;
-        };
-        headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
-    }
-    let length: usize = headers
-        .get("content-length")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
-    let mut body = vec![0; length];
-    if stream.read_exact(&mut body).await.is_err() {
-        return;
-    }
-    let reply = {
-        let mut script = script.lock().unwrap();
-        recorded.lock().unwrap().push(Request {
-            path,
-            authorization: headers.get("authorization").cloned(),
-        });
-        if script.len() > 1 {
-            script.pop_front()
-        } else {
-            script.front().cloned()
-        }
-    };
-    let (code, extra, body) = match reply.unwrap_or(Reply::status(500)) {
-        Reply::Ok(text) => (200, vec![], completion(&text)),
-        Reply::Status(code, extra, body) => (code, extra, body),
-    };
-    let mut response = format!(
-        "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
-        body.len()
-    );
-    for (name, value) in extra {
-        response.push_str(&format!("{name}: {value}\r\n"));
-    }
-    response.push_str("\r\n");
-    response.push_str(&body);
-    let mut stream = stream.into_inner();
-    let _ = stream.write_all(response.as_bytes()).await;
-    let _ = stream.shutdown().await;
-}
 
 /// A node of `pipeline.toml`'s shape with the default budget.
 fn node(id: &str) -> NodeSpec {
@@ -183,11 +37,6 @@ fn node(id: &str) -> NodeSpec {
         inputs: vec![],
         budget: NodeBudget::default(),
     }
-}
-
-/// No environment variable is set.
-fn no_env(_: &str) -> Result<String, std::env::VarError> {
-    Err(std::env::VarError::NotPresent)
 }
 
 /// An executor for `spec` with base URL `url` and a key given in code.
@@ -513,144 +362,6 @@ fn plan_uses_default_endpoint() {
 
 // The fake transport and helpers for in-process tests
 
-/// What the fake transport does with one request.
-#[derive(Debug, Clone)]
-enum Fake {
-    /// After the delay, a successful chat completion with this text.
-    Ok(Duration, String),
-    /// After the delay, a failure with this status and headers, and this body.
-    Status(
-        Duration,
-        u16,
-        Vec<(&'static str, &'static str)>,
-        &'static str,
-    ),
-    /// At once, the error rig's reqwest transport gives for a refused
-    /// connection.
-    Refused,
-    /// Never answers.
-    Hang,
-}
-
-fn fail(status: u16) -> Fake {
-    Fake::Status(Duration::ZERO, status, vec![], "")
-}
-
-/// A rig transport that answers from a script, as rig's reqwest transport
-/// would, and records when each request was sent. Once the script is used up,
-/// its last step is repeated.
-#[derive(Clone, Default)]
-struct FakeTransport {
-    script: Arc<Mutex<VecDeque<Fake>>>,
-    sent: Arc<Mutex<Vec<Instant>>>,
-}
-
-impl FakeTransport {
-    fn new(script: Vec<Fake>) -> Self {
-        Self {
-            script: Arc::new(Mutex::new(script.into())),
-            sent: Arc::default(),
-        }
-    }
-
-    fn sent(&self) -> Vec<Instant> {
-        self.sent.lock().unwrap().clone()
-    }
-}
-
-fn unsupported() -> http_client::Error {
-    http_client::Error::permanent("not supported by the fake transport")
-}
-
-impl HttpClientExt for FakeTransport {
-    fn send(
-        &self,
-        _request: HttpRequest<Bytes>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + Send + 'static {
-        self.sent.lock().unwrap().push(Instant::now());
-        let step = {
-            let mut script = self.script.lock().unwrap();
-            if script.len() > 1 {
-                script.pop_front()
-            } else {
-                script.front().cloned()
-            }
-        };
-        async move {
-            match step.unwrap_or(Fake::Refused) {
-                Fake::Ok(delay, text) => {
-                    tokio::time::sleep(delay).await;
-                    let body = Bytes::from(completion(&text));
-                    let body: LazyBody = Box::pin(async move { Ok(body) });
-                    Ok(Response::builder()
-                        .status(200)
-                        .header("content-type", "application/json")
-                        .body(body)
-                        .unwrap())
-                }
-                Fake::Status(delay, status, headers, body) => {
-                    tokio::time::sleep(delay).await;
-                    let mut map = HeaderMap::new();
-                    map.insert("content-type", HeaderValue::from_static("application/json"));
-                    for (name, value) in headers {
-                        map.insert(name, HeaderValue::from_static(value));
-                    }
-                    let status = StatusCode::from_u16(status).unwrap();
-                    Err(http_client::Error::non_success_with_details(
-                        status,
-                        map,
-                        body.into(),
-                    ))
-                }
-                Fake::Refused => Err(http_client::Error::transient("connection refused")),
-                Fake::Hang => std::future::pending().await,
-            }
-        }
-    }
-
-    fn send_multipart(
-        &self,
-        _request: HttpRequest<MultipartForm>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + Send + 'static {
-        std::future::ready(Err(unsupported()))
-    }
-
-    fn send_streaming(
-        &self,
-        _request: HttpRequest<Bytes>,
-    ) -> impl Future<Output = http_client::Result<StreamingResponse>> + Send {
-        std::future::ready(Err(unsupported()))
-    }
-}
-
-/// Always waits zero.
-struct Zero;
-
-impl Jitter for Zero {
-    fn pick(&self, _bound: Duration) -> Duration {
-        Duration::ZERO
-    }
-}
-
-/// Always waits the whole bound.
-struct Full;
-
-impl Jitter for Full {
-    fn pick(&self, bound: Duration) -> Duration {
-        bound
-    }
-}
-
-/// Records every retry.
-#[derive(Default)]
-struct Events(Mutex<Vec<RetryEvent>>);
-
-impl RetryObserver for Events {
-    fn on_retry(&self, event: &RetryEvent) {
-        self.0.lock().unwrap().push(event.clone());
-    }
-}
-
 /// An executor for `spec` over the fake transport, with a key given in code.
 fn fake_executor(
     spec: &ProviderSpec,
@@ -708,23 +419,6 @@ async fn run_fake(
         ended: start.elapsed(),
         sent: fake.sent().iter().map(|t| *t - start).collect(),
     }
-}
-
-/// Asserts `actual` is within 1 ms after `expected`: tokio's timer rounds
-/// deadlines up to whole milliseconds.
-fn assert_near(actual: Duration, expected: Duration) {
-    assert!(
-        actual >= expected && actual <= expected + Duration::from_millis(1),
-        "{actual:?} is not {expected:?}"
-    );
-}
-
-fn secs(s: u64) -> Duration {
-    Duration::from_secs(s)
-}
-
-fn ms(ms: u64) -> Duration {
-    Duration::from_millis(ms)
 }
 
 /// Runs one node on `executor` directly.
