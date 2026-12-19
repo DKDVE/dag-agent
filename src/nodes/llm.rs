@@ -16,7 +16,7 @@ use crate::config::NodeSpec;
 use crate::engine::{self, NodeError, NodeExecutor};
 use crate::state::RunContext;
 
-use super::provider::Provider;
+use super::provider::{Provider, ProviderSet};
 use super::retry::{call_with_retries, redact_error, FullJitter, Jitter, Retries, RetryObserver};
 
 /// User message for nodes without inputs, since providers require one.
@@ -27,8 +27,8 @@ const MAX_DOCUMENT_CHARS: usize = 8000;
 
 /// Runs nodes against an OpenAI-compatible endpoint.
 ///
-/// The endpoint, API key variable and retry settings come from a
-/// [`Provider`]. The API key is read each time a node runs. Connection errors,
+/// The endpoints, API key variables and retry settings come from a
+/// [`ProviderSet`]. The API key is read each time a node runs. Connection errors,
 /// 429 and 5xx replies are retried with backoff within the node's time
 /// budget.
 ///
@@ -36,7 +36,7 @@ const MAX_DOCUMENT_CHARS: usize = 8000;
 /// callers that need reproducible runs must put a cache in front of it.
 #[derive(Clone)]
 pub struct RigNodeExecutor {
-    provider: Provider,
+    providers: ProviderSet,
     /// Picks the wait before each retry.
     jitter: Arc<dyn Jitter>,
     /// Told about each retry, if set.
@@ -52,10 +52,17 @@ impl RigNodeExecutor {
         Self::with_provider(Provider::default())
     }
 
-    /// Creates an executor that sends its requests to `provider`.
+    /// Creates an executor that sends its requests to `provider`, the only
+    /// provider of its set.
     pub fn with_provider(provider: Provider) -> Self {
+        Self::with_providers(ProviderSet::from(provider))
+    }
+
+    /// Creates an executor for the providers of `providers`. A node without a
+    /// `providers` list uses the set's default.
+    pub fn with_providers(providers: ProviderSet) -> Self {
         Self {
-            provider,
+            providers,
             jitter: Arc::new(FullJitter),
             observer: None,
             http: None,
@@ -83,14 +90,20 @@ impl RigNodeExecutor {
         self
     }
 
-    /// Returns the provider this executor sends its requests to.
+    /// Returns the default provider: the one a node without a `providers`
+    /// list sends its requests to.
     pub fn provider(&self) -> &Provider {
-        &self.provider
+        self.providers.default_provider()
     }
 
-    /// Builds the client for the provider's endpoint, with the API key `key`.
-    fn build_client(&self, key: &str) -> OpenAI {
-        let config = OpenAIConfig::new(key).with_base_url(self.provider.base_url());
+    /// Returns every provider this executor may send requests to.
+    pub fn providers(&self) -> &ProviderSet {
+        &self.providers
+    }
+
+    /// Builds the client for `provider`'s endpoint, with the API key `key`.
+    fn build_client(&self, provider: &Provider, key: &str) -> OpenAI {
+        let config = OpenAIConfig::new(key).with_base_url(provider.base_url());
         match &self.http {
             Some(http) => config.connect(http.clone()),
             None => config.client(),
@@ -107,7 +120,7 @@ impl Default for RigNodeExecutor {
 impl fmt::Debug for RigNodeExecutor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RigNodeExecutor")
-            .field("provider", &self.provider)
+            .field("providers", &self.providers)
             .field("retry_observer", &self.observer.is_some())
             .field("custom_transport", &self.http.is_some())
             .finish()
@@ -148,12 +161,13 @@ impl NodeExecutor for RigNodeExecutor {
             )));
         }
         let prompt = user_message(spec, inputs, ctx)?;
-        self.provider
+        let provider = self.providers.default_provider();
+        provider
             .check()
             .map_err(|error| NodeError::ProviderError(error.to_string()))?;
-        let key = self.provider.api_key(&|name| std::env::var(name))?;
+        let key = provider.api_key(&|name| std::env::var(name))?;
         // Provider replies are relayed in error messages, and some echo the key.
-        self.call(spec, model, prompt, &key)
+        self.call(spec, provider, model, prompt, &key)
             .await
             .map_err(|error| redact_error(error, &key))
     }
@@ -164,11 +178,12 @@ impl RigNodeExecutor {
     async fn call(
         &self,
         spec: &NodeSpec,
+        provider: &Provider,
         model: &str,
         prompt: String,
         key: &str,
     ) -> Result<String, NodeError> {
-        let client = self.build_client(key);
+        let client = self.build_client(provider, key);
 
         let budget = &spec.budget;
         // One model call per round of tool calls, plus one for the final answer.
@@ -185,7 +200,7 @@ impl RigNodeExecutor {
 
         let response = call_with_retries(
             Retries {
-                provider: &self.provider,
+                provider,
                 deadline: engine::deadline_for(spec),
                 providers_left: 1,
                 jitter: self.jitter.as_ref(),

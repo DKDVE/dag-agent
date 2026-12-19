@@ -14,7 +14,7 @@ use clap::{Parser, Subcommand};
 use dag_agent::config::{Dag, NodeSpec};
 use dag_agent::engine::{self, NodeOutput};
 use dag_agent::nodes::{
-    KeyLookup, Provider, RetryEvent, RetryObserver, RigNodeExecutor, API_KEY_VAR,
+    KeyLookup, Provider, ProviderSet, RetryEvent, RetryObserver, RigNodeExecutor, API_KEY_VAR,
     LEGACY_API_KEY_VAR,
 };
 use dag_agent::planner::Planner;
@@ -124,12 +124,12 @@ async fn main() -> anyhow::Result<ExitCode> {
     // Loaded before the UI takes over the terminal, so a bad file and the
     // deprecation warning stay visible.
     let dag = Dag::from_toml(&config).context("could not load the pipeline")?;
-    let provider = Provider::from_env(dag.provider.as_ref());
+    let providers = ProviderSet::from_env(&dag).context("invalid provider settings")?;
     if cli.ui {
         // `DAG_AGENT_BASE_URL` is checked before the UI takes over the
         // terminal; the TOML's own `base_url` was checked when it loaded.
-        provider.check().context("invalid provider settings")?;
-        warn_legacy_key(&provider);
+        providers.check().context("invalid provider settings")?;
+        warn_legacy_key(&providers);
         ui::run(UiOptions {
             config,
             cache: cache_path,
@@ -145,14 +145,14 @@ async fn main() -> anyhow::Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
 
-    warn_legacy_key(&provider);
-    check_run_mode(cli.replay, &cache_path, &provider)?;
+    warn_legacy_key(&providers);
+    check_run_mode(cli.replay, &cache_path, &providers)?;
     if cli.verbose {
         eprintln!("seed: {}", cli.seed);
         eprintln!("cache: {}", cache_path.display());
     }
 
-    let mut llm = RigNodeExecutor::with_provider(provider);
+    let mut llm = RigNodeExecutor::with_providers(providers);
     if cli.verbose {
         llm = llm.with_retry_observer(Arc::new(StderrRetries));
     }
@@ -185,10 +185,10 @@ fn read_document(path: &Path) -> anyhow::Result<String> {
 async fn plan(goal: &str, output: Option<&Path>) -> anyhow::Result<()> {
     let cache_path = default_cache_path("plan");
     // A goal has no pipeline file, so only `DAG_AGENT_BASE_URL` can move it.
-    let provider = Provider::from_env(None);
-    warn_legacy_key(&provider);
-    check_run_mode(false, &cache_path, &provider)?;
-    let llm = Box::new(RigNodeExecutor::with_provider(provider));
+    let providers = ProviderSet::from(Provider::from_env(None));
+    warn_legacy_key(&providers);
+    check_run_mode(false, &cache_path, &providers)?;
+    let llm = Box::new(RigNodeExecutor::with_providers(providers));
     let planner = Planner::new(if output.is_some() {
         Box::new(CachedExecutor::new(
             llm,
@@ -257,11 +257,15 @@ impl RetryObserver for StderrRetries {
     }
 }
 
-/// Prints a deprecation warning if the API key comes from the old variable.
+/// Prints a deprecation warning, at most once, if any provider's API key
+/// comes from the old variable.
 ///
 /// Called once per run by `main`; the library itself never prints.
-fn warn_legacy_key(provider: &Provider) {
-    if provider.lookup_key(&|name| std::env::var(name)) == KeyLookup::Legacy {
+fn warn_legacy_key(providers: &ProviderSet) {
+    let legacy = providers
+        .iter()
+        .any(|provider| provider.lookup_key(&|name| std::env::var(name)) == KeyLookup::Legacy);
+    if legacy {
         eprintln!("warning: {LEGACY_API_KEY_VAR} is deprecated; set {API_KEY_VAR} instead");
     }
 }
@@ -272,7 +276,7 @@ fn warn_legacy_key(provider: &Provider) {
 /// silently return old responses. A replay needs no API key and no valid
 /// endpoint if its cache file exists; should a response be missing from it,
 /// the node reports the problem.
-fn check_run_mode(replay: bool, cache_path: &Path, provider: &Provider) -> anyhow::Result<()> {
+fn check_run_mode(replay: bool, cache_path: &Path, providers: &ProviderSet) -> anyhow::Result<()> {
     let cache_exists = cache_path
         .try_exists()
         .with_context(|| format!("could not access cache file `{}`", cache_path.display()))?;
@@ -282,7 +286,7 @@ fn check_run_mode(replay: bool, cache_path: &Path, provider: &Provider) -> anyho
     // Like the key, the endpoint matters only once a live call may be made.
     // `DAG_AGENT_BASE_URL` is checked here, before any node runs; the TOML's
     // own `base_url` was checked when the pipeline loaded.
-    provider.check().context("invalid provider settings")?;
+    providers.check().context("invalid provider settings")?;
     ensure!(
         !cache_exists,
         "cache file `{}` already exists. Pass --replay to reuse it, or choose another --cache path.",
@@ -294,8 +298,18 @@ fn check_run_mode(replay: bool, cache_path: &Path, provider: &Provider) -> anyho
             cache_path.display()
         );
     }
-    if let KeyLookup::Missing { name, .. } = provider.lookup_key(&|name| std::env::var(name)) {
-        anyhow::bail!("{name} not set. Export it to run live LLM calls.");
+    // Every defined provider, not only those some node lists: any of them
+    // may be reached once a node fails over.
+    for provider in providers.iter() {
+        if let KeyLookup::Missing { name, .. } = provider.lookup_key(&|name| std::env::var(name)) {
+            if providers.len() > 1 {
+                anyhow::bail!(
+                    "{name} not set (provider `{}`). Export it to run live LLM calls.",
+                    provider.name()
+                );
+            }
+            anyhow::bail!("{name} not set. Export it to run live LLM calls.");
+        }
     }
     Ok(())
 }

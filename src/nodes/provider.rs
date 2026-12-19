@@ -1,12 +1,12 @@
-//! The provider a run sends its LLM calls to: endpoint, API key and retry
-//! settings, resolved from the pipeline's `[provider]` section and the
-//! environment.
+//! The providers a run sends its LLM calls to: endpoint, API key and retry
+//! settings of each, resolved from the pipeline's `[provider]` section or
+//! `[providers.<name>]` tables and the environment.
 
 use std::env::VarError;
 use std::fmt;
 use std::time::Duration;
 
-use crate::config::{ConfigError, ProviderSpec};
+use crate::config::{ConfigError, Dag, ProviderSpec};
 use crate::engine::NodeError;
 
 /// Environment variable holding the API key unless `api_key_env` names another.
@@ -93,8 +93,19 @@ impl Provider {
     /// as given; [`check`](Self::check) reports it.
     pub fn from_config(spec: Option<&ProviderSpec>, env: EnvLookup<'_>) -> Self {
         let default = ProviderSpec::default();
-        let spec = spec.unwrap_or(&default);
-        let (base_url, base_url_from) = resolve_base_url(spec, env);
+        Self::resolve(
+            ProviderSpec::DEFAULT_NAME,
+            spec.unwrap_or(&default),
+            env,
+            true,
+        )
+    }
+
+    /// Resolves the provider `name` from `spec`. [`BASE_URL_VAR`] overrides
+    /// its base URL only when `use_env` is set: for the default provider
+    /// (Decision 03.12).
+    fn resolve(name: &str, spec: &ProviderSpec, env: EnvLookup<'_>, use_env: bool) -> Self {
+        let (base_url, base_url_from) = resolve_base_url(spec, env, use_env);
         let key = match &spec.api_key_env {
             Some(name) => KeySource::Var {
                 name: name.clone(),
@@ -107,7 +118,7 @@ impl Provider {
         };
         let millis = Duration::from_millis;
         Self {
-            name: ProviderSpec::DEFAULT_NAME.to_owned(),
+            name: name.to_owned(),
             base_url,
             base_url_from,
             key,
@@ -239,10 +250,18 @@ impl Provider {
 }
 
 /// Returns the base URL and the setting it came from: `env(BASE_URL_VAR)` if
-/// set and not blank, else `spec.base_url`, else [`DEFAULT_BASE_URL`]. The one
-/// place the endpoint is resolved.
-fn resolve_base_url(spec: &ProviderSpec, env: EnvLookup<'_>) -> (String, &'static str) {
-    if let Some(url) = env(BASE_URL_VAR).ok().filter(|url| !url.trim().is_empty()) {
+/// `use_env` and it is set and not blank, else `spec.base_url`, else
+/// [`DEFAULT_BASE_URL`]. The one place the endpoint is resolved.
+fn resolve_base_url(
+    spec: &ProviderSpec,
+    env: EnvLookup<'_>,
+    use_env: bool,
+) -> (String, &'static str) {
+    let from_env = use_env
+        .then(|| env(BASE_URL_VAR).ok())
+        .flatten()
+        .filter(|url| !url.trim().is_empty());
+    if let Some(url) = from_env {
         return (url, BASE_URL_VAR);
     }
     match &spec.base_url {
@@ -257,6 +276,143 @@ impl Default for Provider {
     /// provider of [`RigNodeExecutor::default`](super::RigNodeExecutor).
     fn default() -> Self {
         Self::from_env(None)
+    }
+}
+
+/// Every provider a pipeline defines, by name, and which one is the default.
+///
+/// Built once per run. A node's `providers` list names providers of this set;
+/// a node without a list uses the default.
+#[derive(Clone, Debug)]
+pub struct ProviderSet {
+    /// In name order; names are unique.
+    providers: Vec<Provider>,
+    /// Index of the default provider in `providers`.
+    default: usize,
+}
+
+impl ProviderSet {
+    /// Resolves every provider `dag` defines, looking environment variables
+    /// up with `env`. Each provider takes its own settings and the defaults
+    /// for the rest (Decision 03.8). [`BASE_URL_VAR`] overrides the base URL
+    /// of the default provider only (Decision 03.12). API keys are not read
+    /// here.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::MissingDefaultProvider`] if several providers
+    /// are defined and `default_provider` is absent, or
+    /// [`ConfigError::UnknownProvider`] if `default_provider` names none of
+    /// them. [`Dag::from_toml`] already rejects both; a `Dag` built in code
+    /// has not been checked.
+    pub fn from_config(dag: &Dag, env: EnvLookup<'_>) -> Result<Self, ConfigError> {
+        let defined = dag.provider_names();
+        let default = match dag.default_provider_name() {
+            Some(name) if defined.contains(&name) => name.to_owned(),
+            Some(name) => {
+                return Err(ConfigError::UnknownProvider {
+                    setting: "default_provider".into(),
+                    name: name.to_owned(),
+                })
+            }
+            None => {
+                return Err(ConfigError::MissingDefaultProvider {
+                    defined: defined.iter().map(|&name| name.to_owned()).collect(),
+                })
+            }
+        };
+        let resolve =
+            |name: &str, spec: &ProviderSpec| Provider::resolve(name, spec, env, name == default);
+        let shorthand = ProviderSpec::default();
+        // A `BTreeMap` iterates in name order.
+        let providers: Vec<Provider> = match &dag.providers {
+            Some(specs) => specs
+                .iter()
+                .map(|(name, spec)| resolve(name, spec))
+                .collect(),
+            None => vec![resolve(
+                ProviderSpec::DEFAULT_NAME,
+                dag.provider.as_ref().unwrap_or(&shorthand),
+            )],
+        };
+        let default = providers
+            .iter()
+            .position(|provider| provider.name() == default)
+            .unwrap_or_default();
+        Ok(Self { providers, default })
+    }
+
+    /// Same as [`from_config`](Self::from_config), reading the process
+    /// environment.
+    ///
+    /// # Errors
+    ///
+    /// As for [`from_config`](Self::from_config).
+    pub fn from_env(dag: &Dag) -> Result<Self, ConfigError> {
+        Self::from_config(dag, &|name| std::env::var(name))
+    }
+
+    /// Returns the provider called `name`, if defined.
+    pub fn get(&self, name: &str) -> Option<&Provider> {
+        self.providers
+            .iter()
+            .find(|provider| provider.name() == name)
+    }
+
+    /// Returns the default provider, used by nodes without a `providers`
+    /// list.
+    pub fn default_provider(&self) -> &Provider {
+        // Every constructor makes `default` a valid index.
+        &self.providers[self.default]
+    }
+
+    /// Returns every provider, in name order.
+    pub fn iter(&self) -> impl Iterator<Item = &Provider> {
+        self.providers.iter()
+    }
+
+    /// Number of providers; at least 1.
+    pub fn len(&self) -> usize {
+        self.providers.len()
+    }
+
+    /// Always `false`: a set has at least one provider.
+    pub fn is_empty(&self) -> bool {
+        self.providers.is_empty()
+    }
+
+    /// Uses `key` as the API key of every provider instead of reading
+    /// environment variables; for tests and library users.
+    pub fn with_api_key(self, key: impl Into<String>) -> Self {
+        let key = key.into();
+        let providers = self
+            .providers
+            .into_iter()
+            .map(|provider| provider.with_api_key(key.as_str()))
+            .collect();
+        Self {
+            providers,
+            default: self.default,
+        }
+    }
+
+    /// Checks every provider's base URL, in name order.
+    ///
+    /// # Errors
+    ///
+    /// The first error of [`Provider::check`].
+    pub fn check(&self) -> Result<(), ConfigError> {
+        self.iter().try_for_each(Provider::check)
+    }
+}
+
+impl From<Provider> for ProviderSet {
+    /// A set of one provider, which is also the default.
+    fn from(provider: Provider) -> Self {
+        Self {
+            providers: vec![provider],
+            default: 0,
+        }
     }
 }
 
@@ -442,6 +598,96 @@ mod tests {
             check(&[(BASE_URL_VAR, Some("localhost:3001/v1"))]),
             Err("provider `default`: DAG_AGENT_BASE_URL must start with http:// or https://, got `localhost:3001/v1`".into())
         );
+    }
+
+    fn dag(toml: &str) -> Dag {
+        match toml::from_str(&format!(
+            "{toml}\n[[nodes]]\nid = \"a\"\nmodel = \"openai:auto\"\npreamble = \"p\"\n"
+        )) {
+            Ok(dag) => dag,
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    const TWO: &str = "default_provider = \"primary\"\n\
+        [providers.primary]\nbase_url = \"http://primary/v1\"\n\
+        [providers.backup]\nbase_url = \"http://backup/v1\"\nmax_attempts = 5\n";
+
+    #[test]
+    fn env_applies_to_default_only() -> Result<(), ConfigError> {
+        let env = env_of(&[(BASE_URL_VAR, Some("http://env/v1"))]);
+        let set = ProviderSet::from_config(&dag(TWO), &env)?;
+        let url = |name| set.get(name).map(Provider::base_url);
+        assert_eq!(url("primary"), Some("http://env/v1"));
+        assert_eq!(url("backup"), Some("http://backup/v1"));
+        assert_eq!(set.default_provider().name(), "primary");
+
+        // The default chosen by `default_provider`, not the first by name.
+        let other = TWO.replace(
+            "default_provider = \"primary\"",
+            "default_provider = \"backup\"",
+        );
+        let set = ProviderSet::from_config(&dag(&other), &env)?;
+        assert_eq!(
+            set.get("backup").map(Provider::base_url),
+            Some("http://env/v1")
+        );
+        assert_eq!(
+            set.get("primary").map(Provider::base_url),
+            Some("http://primary/v1")
+        );
+
+        // The shorthand and a file without a provider section are `default`.
+        for toml in ["", "[provider]\nbase_url = \"http://toml/v1\"\n"] {
+            let set = ProviderSet::from_config(&dag(toml), &env)?;
+            assert_eq!(set.len(), 1);
+            assert_eq!(set.default_provider().name(), "default");
+            assert_eq!(set.default_provider().base_url(), "http://env/v1");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn provider_set_defaults_per_entry() -> Result<(), ConfigError> {
+        let set = ProviderSet::from_config(&dag(TWO), &env_of(&[]))?;
+        let names: Vec<&str> = set.iter().map(Provider::name).collect();
+        assert_eq!(names, ["backup", "primary"]);
+        let backup = set.get("backup").map(Provider::max_attempts);
+        assert_eq!(backup, Some(5));
+        let Some(primary) = set.get("primary") else {
+            panic!("primary missing");
+        };
+        assert_eq!(primary.max_attempts(), 3);
+        assert_eq!(primary.backoff_base(), Duration::from_millis(500));
+        assert_eq!(primary.backoff_max(), Duration::from_secs(8));
+        assert_eq!(set.get("ghost").map(Provider::name), None);
+
+        // A `Dag` built in code is not validated; the set reports it.
+        let mut unchecked = dag(TWO);
+        unchecked.default_provider = None;
+        assert!(matches!(
+            ProviderSet::from_config(&unchecked, &env_of(&[])),
+            Err(ConfigError::MissingDefaultProvider { .. })
+        ));
+        unchecked.default_provider = Some("ghost".into());
+        assert!(matches!(
+            ProviderSet::from_config(&unchecked, &env_of(&[])),
+            Err(ConfigError::UnknownProvider { .. })
+        ));
+
+        // Each provider's base URL is checked under its own name.
+        let bad = ProviderSet::from_config(
+            &dag("default_provider = \"a\"\n[providers.a]\n[providers.b]\n"),
+            &env_of(&[(BASE_URL_VAR, Some("nope"))]),
+        )?;
+        assert_eq!(
+            bad.check().map_err(|e| e.to_string()),
+            Err(
+                "provider `a`: DAG_AGENT_BASE_URL must start with http:// or https://, got `nope`"
+                    .into()
+            )
+        );
+        Ok(())
     }
 
     #[test]

@@ -2,8 +2,12 @@
 //! provider, routing, failover, the warning and `--strict`, and what the cache
 //! records.
 
+mod common;
+
 use std::path::Path;
 use std::process::{Command, Output};
+
+use common::*;
 
 /// Writes `toml` to a pipeline file in a fresh temp dir and runs the binary
 /// on it with `args`, with dag-agent's variables cleared.
@@ -101,4 +105,104 @@ fn valid_provider_tables_pass_validate() {
     );
     let output = run_with(&toml, &["--validate"]);
     assert!(output.status.success(), "{}", stderr(&output));
+}
+
+/// One node `a` with the settings `node`, after `extra`.
+fn pipeline(extra: &str, node: &str) -> String {
+    format!("{extra}\n[[nodes]]\nid = \"a\"\nmodel = \"openai:auto\"\npreamble = \"p\"\n{node}\n")
+}
+
+/// A `[providers.<name>]` table for `url` with 1 ms backoff.
+fn table(name: &str, url: &str, extra: &str) -> String {
+    format!(
+        "[providers.{name}]\nbase_url = \"{url}\"\nbackoff_base_ms = 1\nbackoff_max_ms = 1\n{extra}"
+    )
+}
+
+/// Runs `toml` live in a fresh temp dir with `DAG_AGENT_API_KEY` set, the
+/// variables `vars` and any `flags`; the cache goes to `run.jsonl` there.
+/// Returns the output and the temp dir.
+async fn run_live(
+    toml: &str,
+    flags: &[&str],
+    vars: &[(&str, &str)],
+) -> (Output, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("pipeline.toml");
+    std::fs::write(&config, toml).unwrap();
+    // Asynchronous, so the mock servers on this runtime keep answering.
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_dag-agent"));
+    command
+        .arg("--config")
+        .arg(&config)
+        .args(["--cache", "run.jsonl"])
+        .args(flags)
+        .current_dir(dir.path())
+        .env_remove("FREELLMAPI_API_KEY")
+        .env_remove("DAG_AGENT_BASE_URL")
+        .env("DAG_AGENT_API_KEY", "test-key");
+    for (name, value) in vars {
+        command.env(name, value);
+    }
+    (command.output().await.unwrap(), dir)
+}
+
+// AC7 — the default provider
+
+#[tokio::test]
+async fn single_provider_is_default() {
+    let only = MockServer::start(vec![Reply::ok("from only")]).await;
+    let toml = pipeline(&table("only", &only.url, ""), "");
+    let (output, _dir) = run_live(&toml, &[], &[]).await;
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(only.count(), 1);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "from only\n");
+
+    let shorthand = MockServer::start(vec![Reply::ok("from shorthand")]).await;
+    let toml = pipeline(
+        &format!("[provider]\nbase_url = \"{}\"\n", shorthand.url),
+        "",
+    );
+    let (output, _dir) = run_live(&toml, &[], &[]).await;
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(shorthand.count(), 1);
+}
+
+#[tokio::test]
+async fn default_provider_selects() {
+    let primary = MockServer::start(vec![Reply::ok("primary")]).await;
+    let backup = MockServer::start(vec![Reply::ok("backup")]).await;
+    let toml = pipeline(
+        &format!(
+            "default_provider = \"backup\"\n{}{}",
+            table("primary", &primary.url, ""),
+            table("backup", &backup.url, "")
+        ),
+        "",
+    );
+    let (output, _dir) = run_live(&toml, &[], &[]).await;
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!((primary.count(), backup.count()), (0, 1));
+}
+
+#[tokio::test]
+async fn missing_fallback_key_is_reported_before_run() {
+    let primary = MockServer::start(vec![Reply::ok("primary")]).await;
+    let backup = MockServer::start(vec![Reply::ok("backup")]).await;
+    let toml = pipeline(
+        &format!(
+            "default_provider = \"primary\"\n{}{}",
+            table("primary", &primary.url, ""),
+            table("backup", &backup.url, "api_key_env = \"MY_BACKUP_KEY\"\n")
+        ),
+        "providers = [\"primary\", \"backup\"]",
+    );
+    let (output, _dir) = run_live(&toml, &[], &[]).await;
+    assert!(!output.status.success());
+    let err = stderr(&output);
+    assert!(
+        err.contains("MY_BACKUP_KEY not set (provider `backup`). Export it to run live LLM calls."),
+        "{err}"
+    );
+    assert_eq!((primary.count(), backup.count()), (0, 0));
 }

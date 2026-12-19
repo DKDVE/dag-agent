@@ -23,7 +23,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use crate::config::{ConfigError, Dag};
 use crate::engine::{self, NodeExecutor};
-use crate::nodes::{Provider, RetryEvent, RetryObserver, RigNodeExecutor};
+use crate::nodes::{ProviderSet, RetryEvent, RetryObserver, RigNodeExecutor};
 use crate::replay::ResponseCache;
 use crate::state::RunContext;
 use runner::Progress;
@@ -61,7 +61,7 @@ pub struct UiOptions {
 pub fn run(options: UiOptions) -> Result<(), UiError> {
     let dag = Dag::from_toml(&options.config)?;
     let (sender, receiver) = mpsc::unbounded_channel();
-    let live = RigNodeExecutor::with_provider(Provider::from_env(dag.provider.as_ref()))
+    let live = RigNodeExecutor::with_providers(ProviderSet::from_env(&dag)?)
         .with_retry_observer(Arc::new(ChannelRetries(sender)));
     let mut app = App::new(
         dag,
@@ -375,7 +375,9 @@ impl App {
                 self.message = "Pipeline unchanged.".into();
             }
             Ok(dag) => {
-                let provider_changed = dag.provider != self.dag.provider;
+                let provider_changed = dag.provider != self.dag.provider
+                    || dag.providers != self.dag.providers
+                    || dag.default_provider != self.dag.default_provider;
                 self.nodes = pending_nodes(&dag);
                 self.dag = dag;
                 self.enter(Mode::Idle);
