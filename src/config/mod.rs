@@ -2,7 +2,7 @@
 
 mod error;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -17,12 +17,23 @@ pub struct Dag {
     pub nodes: Vec<NodeSpec>,
     /// The `[provider]` section: endpoint, API key variable and retry
     /// settings of the single provider, named `default`. Absent means every
-    /// setting takes its default.
+    /// setting takes its default. Shorthand for `[providers.default]`; a file
+    /// may not have both forms.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<ProviderSpec>,
+    /// The `[providers.<name>]` tables: named providers that nodes list in
+    /// their `providers`. Kept in name order; the order of the tables in the
+    /// file is never used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub providers: Option<BTreeMap<String, ProviderSpec>>,
+    /// The provider used by nodes without a `providers` list. Required when
+    /// two or more providers are defined; with one, that one is the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_provider: Option<String>,
 }
 
-/// Settings of an LLM provider, from the `[provider]` section of a pipeline.
+/// Settings of an LLM provider, from the `[provider]` section of a pipeline or
+/// one of its `[providers.<name>]` tables.
 ///
 /// Every field is optional; [`Provider`](crate::nodes::Provider) applies the
 /// defaults. None of these settings is part of a response's cache key.
@@ -73,25 +84,26 @@ impl ProviderSpec {
     ///
     /// # Errors
     ///
-    /// Returns [`ConfigError::InvalidProvider`] naming `setting` and `url`.
-    pub fn check_base_url(url: &str, setting: &str) -> Result<(), ConfigError> {
+    /// Returns [`ConfigError::InvalidProvider`] naming `provider`, `setting`
+    /// and `url`.
+    pub fn check_base_url(provider: &str, url: &str, setting: &str) -> Result<(), ConfigError> {
         if url.starts_with("http://") || url.starts_with("https://") {
             return Ok(());
         }
         Err(ConfigError::InvalidProvider {
-            provider: Self::DEFAULT_NAME.into(),
+            provider: provider.into(),
             reason: format!("{setting} must start with http:// or https://, got `{url}`"),
         })
     }
 
-    /// Checks every field that is set.
-    fn validate(&self) -> Result<(), ConfigError> {
+    /// Checks every field that is set, naming the provider `name` in errors.
+    fn validate(&self, name: &str) -> Result<(), ConfigError> {
         let invalid = |reason: String| ConfigError::InvalidProvider {
-            provider: Self::DEFAULT_NAME.into(),
+            provider: name.into(),
             reason,
         };
         if let Some(url) = &self.base_url {
-            Self::check_base_url(url, "base_url")?;
+            Self::check_base_url(name, url, "base_url")?;
         }
         if self
             .api_key_env
@@ -155,6 +167,31 @@ pub struct AgentSpec {
     /// Tools the agent may call.
     #[serde(default)]
     pub tools: Vec<ToolSpec>,
+    /// Providers to try, in order: the first, then each fallback. Empty
+    /// means the pipeline's default provider alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub providers: Vec<String>,
+    /// Model sent to a fallback provider instead of `model`, by provider
+    /// name; each value has the form `openai:<model-name>`. The cache key
+    /// keeps `model` whichever model serves.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_overrides: BTreeMap<String, String>,
+}
+
+impl AgentSpec {
+    /// Returns the providers to try, in order, each with the model it is sent:
+    /// `providers`, or `default` alone when that list is empty, and for each
+    /// its `model_overrides` entry, or else `model`.
+    pub fn route<'a>(&'a self, default: &'a str) -> Vec<(&'a str, &'a str)> {
+        let model_for = |name: &'a str| {
+            let model = self.model_overrides.get(name).unwrap_or(&self.model);
+            (name, model.as_str())
+        };
+        if self.providers.is_empty() {
+            return vec![model_for(default)];
+        }
+        self.providers.iter().map(|name| model_for(name)).collect()
+    }
 }
 
 /// A tool made available to an agent.
@@ -189,22 +226,98 @@ impl Default for NodeBudget {
     }
 }
 
+/// Checks that `model` has the form `openai:<model-name>`; on failure returns
+/// the text before the first colon, or the whole string if it has none.
+fn check_model(model: &str) -> Result<(), &str> {
+    let (prefix, name) = model.split_once(':').unwrap_or((model, ""));
+    if prefix == "openai" && !name.trim().is_empty() {
+        return Ok(());
+    }
+    Err(prefix)
+}
+
+/// Whether `name` is non-empty and only has letters, digits, `_` and `-`.
+fn is_valid_provider_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
 impl NodeSpec {
     /// Checks that the model has the form `openai:<model-name>`.
     fn validate_model(&self) -> Result<(), ConfigError> {
-        let model = self.agent.model.as_str();
-        let (prefix, name) = model.split_once(':').unwrap_or((model, ""));
-        if prefix == "openai" && !name.trim().is_empty() {
-            return Ok(());
-        }
-        Err(ConfigError::ValidationError {
+        check_model(&self.agent.model).map_err(|prefix| ConfigError::ValidationError {
             node: self.id.clone(),
             prefix: prefix.to_owned(),
         })
     }
+
+    /// Checks the node's `providers` list and `model_overrides` against the
+    /// defined providers `defined`; `default` is the default provider.
+    fn validate_route(&self, defined: &[&str], default: &str) -> Result<(), ConfigError> {
+        let invalid = |reason: String| ConfigError::InvalidRoute {
+            node: self.id.clone(),
+            reason,
+        };
+        let mut seen = HashSet::new();
+        for name in &self.agent.providers {
+            if !defined.contains(&name.as_str()) {
+                return Err(ConfigError::UnknownProvider {
+                    setting: format!("node `{}`: providers", self.id),
+                    name: name.clone(),
+                });
+            }
+            if !seen.insert(name.as_str()) {
+                return Err(invalid(format!("provider `{name}` is listed twice")));
+            }
+        }
+        let route = self.agent.route(default);
+        for (name, model) in &self.agent.model_overrides {
+            if route.first().is_some_and(|(first, _)| first == name) {
+                return Err(invalid(format!(
+                    "model_overrides names `{name}`, the node's first provider; set `model` instead"
+                )));
+            }
+            if !route.iter().any(|(listed, _)| listed == name) {
+                return Err(invalid(format!(
+                    "model_overrides names `{name}`, which is not in the node's providers"
+                )));
+            }
+            if check_model(model).is_err() {
+                return Err(invalid(format!(
+                    "model_overrides value for `{name}` must have the form openai:<model-name>, got `{model}`"
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Dag {
+    /// Returns the names of the defined providers, in name order: `default`
+    /// for the `[provider]` section or for a file without a provider section,
+    /// otherwise the names of the `[providers.<name>]` tables.
+    pub fn provider_names(&self) -> Vec<&str> {
+        match &self.providers {
+            Some(providers) => providers.keys().map(String::as_str).collect(),
+            None => vec![ProviderSpec::DEFAULT_NAME],
+        }
+    }
+
+    /// Returns the name of the default provider: `default_provider` if set,
+    /// else the only defined provider, else `None` (several providers and no
+    /// `default_provider`, which validation rejects).
+    pub fn default_provider_name(&self) -> Option<&str> {
+        if let Some(name) = &self.default_provider {
+            return Some(name.as_str());
+        }
+        match self.provider_names().as_slice() {
+            [only] => Some(only),
+            _ => None,
+        }
+    }
+
     /// Loads a pipeline from the TOML file at `path` and validates it.
     ///
     /// # Errors
@@ -212,7 +325,9 @@ impl Dag {
     /// Returns a [`ConfigError`] if the file cannot be read or parsed, if two
     /// nodes share an ID, if a model is not of the form `openai:<model-name>`,
     /// if an input names a node that does not exist, if the inputs form a
-    /// cycle, or if a `[provider]` setting is out of range.
+    /// cycle, if a provider setting is out of range, or if the provider
+    /// sections, `default_provider` or a node's `providers` or
+    /// `model_overrides` do not fit together.
     pub fn from_toml(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
         let path = path.as_ref();
         let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
@@ -233,9 +348,8 @@ impl Dag {
     }
 
     fn validate(&self) -> Result<(), ConfigError> {
-        if let Some(provider) = &self.provider {
-            provider.validate()?;
-        }
+        let default = self.validate_providers()?;
+        let defined = self.provider_names();
         let mut by_id = HashMap::with_capacity(self.nodes.len());
         for node in &self.nodes {
             if by_id.insert(node.id.as_str(), node).is_some() {
@@ -246,6 +360,7 @@ impl Dag {
         }
         for node in &self.nodes {
             node.validate_model()?;
+            node.validate_route(&defined, default)?;
             for input in &node.inputs {
                 if !by_id.contains_key(input.as_str()) {
                     return Err(ConfigError::UnknownInput {
@@ -256,6 +371,47 @@ impl Dag {
             }
         }
         self.check_acyclic(&by_id)
+    }
+
+    /// Checks the provider sections and `default_provider`, and returns the
+    /// name of the default provider.
+    fn validate_providers(&self) -> Result<&str, ConfigError> {
+        match (&self.provider, &self.providers) {
+            (Some(_), Some(_)) => return Err(ConfigError::ConflictingProviderSections),
+            (Some(spec), None) => spec.validate(ProviderSpec::DEFAULT_NAME)?,
+            (None, Some(providers)) => {
+                if providers.is_empty() {
+                    return Err(ConfigError::InvalidProvider {
+                        provider: "providers".into(),
+                        reason: "defines no provider".into(),
+                    });
+                }
+                for (name, spec) in providers {
+                    if !is_valid_provider_name(name) {
+                        return Err(ConfigError::InvalidProvider {
+                            provider: name.clone(),
+                            reason: "name may only contain letters, digits, `_` and `-`".into(),
+                        });
+                    }
+                    spec.validate(name)?;
+                }
+            }
+            (None, None) => {}
+        }
+        let defined = self.provider_names();
+        match &self.default_provider {
+            Some(name) if !defined.contains(&name.as_str()) => Err(ConfigError::UnknownProvider {
+                setting: "default_provider".into(),
+                name: name.clone(),
+            }),
+            Some(name) => Ok(name),
+            None => match defined.as_slice() {
+                [only] => Ok(only),
+                _ => Err(ConfigError::MissingDefaultProvider {
+                    defined: defined.iter().map(|&name| name.to_owned()).collect(),
+                }),
+            },
+        }
     }
 
     /// Rejects cyclic graphs. Nodes are visited in declaration order, so the
@@ -381,6 +537,8 @@ mod tests {
                         name: "search".into(),
                         description: "Search the web".into(),
                     }],
+                    providers: vec![],
+                    model_overrides: BTreeMap::new(),
                 },
                 inputs: vec![],
                 budget: NodeBudget {
@@ -532,6 +690,121 @@ mod tests {
         }
         // The bounds themselves are accepted.
         with_section("[provider]\nattempt_timeout_ms = 1\nbackoff_base_ms = 0\n")?;
+        Ok(())
+    }
+
+    /// Parses `extra` (top-level settings and provider tables) followed by
+    /// one node `a` with the node settings `node`.
+    fn with_providers(extra: &str, node: &str) -> Result<Dag, ConfigError> {
+        parse(&format!(
+            "{extra}\n[[nodes]]\nid = \"a\"\nmodel = \"openai:auto\"\npreamble = \"p\"\n{node}\n"
+        ))
+    }
+
+    const TWO: &str = "default_provider = \"primary\"\n[providers.primary]\n[providers.backup]\n";
+
+    #[test]
+    fn provider_table_validation() -> Result<(), ConfigError> {
+        // Accepted forms.
+        let dag = with_providers(TWO, "providers = [\"primary\", \"backup\"]\nmodel_overrides = { backup = \"openai:small\" }")?;
+        assert_eq!(dag.provider_names(), ["backup", "primary"]);
+        assert_eq!(dag.default_provider_name(), Some("primary"));
+        assert_eq!(
+            dag.nodes[0].agent.route("primary"),
+            [("primary", "openai:auto"), ("backup", "openai:small")]
+        );
+        let one = with_providers("[providers.only]\n", "")?;
+        assert_eq!(one.default_provider_name(), Some("only"));
+        assert_eq!(one.nodes[0].agent.route("only"), [("only", "openai:auto")]);
+        let none = with_providers("", "providers = [\"default\"]")?;
+        assert_eq!(none.provider_names(), ["default"]);
+        assert_eq!(none.default_provider_name(), Some("default"));
+        with_providers("default_provider = \"default\"\n[provider]\n", "")?;
+        with_providers(
+            "default_provider = \"backup\"\n[providers.primary]\n[providers.backup]\n",
+            "",
+        )?;
+
+        let cases: &[(&str, &str, &str)] = &[
+            (
+                "[provider]\n[providers.primary]\n",
+                "",
+                "use either [provider] or [providers.<name>], not both",
+            ),
+            ("[providers]\n", "", "provider `providers`: defines no provider"),
+            (
+                "[providers.\"a b\"]\n",
+                "",
+                "provider `a b`: name may only contain letters, digits, `_` and `-`",
+            ),
+            (
+                "default_provider = \"primary\"\n[providers.primary]\n[providers.backup]\nmax_attempts = 0\n",
+                "",
+                "provider `backup`: max_attempts must be at least 1",
+            ),
+            (
+                "[providers.primary]\nbase_url = \"ftp://x\"\n",
+                "",
+                "provider `primary`: base_url must start with http:// or https://, got `ftp://x`",
+            ),
+            (
+                "[providers.primary]\n[providers.backup]\n",
+                "",
+                "default_provider is required when several providers are defined (backup, primary)",
+            ),
+            (
+                "default_provider = \"ghost\"\n[providers.primary]\n",
+                "",
+                "default_provider names undefined provider `ghost`",
+            ),
+            (
+                "default_provider = \"ghost\"\n",
+                "",
+                "default_provider names undefined provider `ghost`",
+            ),
+            (
+                TWO,
+                "providers = [\"primary\", \"ghost\"]",
+                "node `a`: providers names undefined provider `ghost`",
+            ),
+            (
+                "",
+                "providers = [\"primary\"]",
+                "node `a`: providers names undefined provider `primary`",
+            ),
+            (
+                TWO,
+                "providers = [\"primary\", \"primary\"]",
+                "node `a`: provider `primary` is listed twice",
+            ),
+            (
+                TWO,
+                "providers = [\"primary\", \"backup\"]\nmodel_overrides = { primary = \"openai:x\" }",
+                "node `a`: model_overrides names `primary`, the node's first provider; set `model` instead",
+            ),
+            (
+                TWO,
+                "model_overrides = { primary = \"openai:x\" }",
+                "node `a`: model_overrides names `primary`, the node's first provider; set `model` instead",
+            ),
+            (
+                TWO,
+                "providers = [\"primary\"]\nmodel_overrides = { backup = \"openai:x\" }",
+                "node `a`: model_overrides names `backup`, which is not in the node's providers",
+            ),
+            (
+                TWO,
+                "providers = [\"primary\", \"backup\"]\nmodel_overrides = { backup = \"x\" }",
+                "node `a`: model_overrides value for `backup` must have the form openai:<model-name>, got `x`",
+            ),
+        ];
+        for (extra, node, expected) in cases {
+            assert_eq!(
+                &message(with_providers(extra, node)),
+                expected,
+                "{extra} / {node}"
+            );
+        }
         Ok(())
     }
 

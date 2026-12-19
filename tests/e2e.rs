@@ -42,6 +42,8 @@ fn node(id: &str, inputs: &[&str]) -> NodeSpec {
             model: "openai:auto".into(),
             preamble: "p".into(),
             tools: vec![],
+            providers: vec![],
+            model_overrides: Default::default(),
         },
         inputs: inputs.iter().map(|&input| input.into()).collect(),
         budget: NodeBudget::default(),

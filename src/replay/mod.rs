@@ -442,7 +442,7 @@ mod tests {
         ) {
             let spec = NodeSpec {
                 id: id.clone(),
-                agent: AgentSpec { model: model.clone(), preamble: preamble.clone(), tools: vec![] },
+                agent: AgentSpec { model: model.clone(), preamble: preamble.clone(), tools: vec![], providers: vec![], model_overrides: Default::default() },
                 inputs: upstream.keys().cloned().collect(),
                 budget: NodeBudget { max_tokens, ..NodeBudget::default() },
             };
@@ -477,6 +477,8 @@ mod tests {
                 model: "m".into(),
                 preamble: "p".into(),
                 tools: vec![],
+                providers: vec![],
+                model_overrides: Default::default(),
             },
             inputs: vec!["researcher".into()],
             budget: NodeBudget::default(),

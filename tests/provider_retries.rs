@@ -177,6 +177,8 @@ fn node(id: &str) -> NodeSpec {
             model: "openai:auto".into(),
             preamble: "p".into(),
             tools: vec![],
+            providers: vec![],
+            model_overrides: Default::default(),
         },
         inputs: vec![],
         budget: NodeBudget::default(),

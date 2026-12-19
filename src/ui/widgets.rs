@@ -390,6 +390,8 @@ mod tests {
                 model: "openai:auto".into(),
                 preamble: "p".into(),
                 tools: vec![],
+                providers: vec![],
+                model_overrides: Default::default(),
             },
             inputs: inputs.iter().map(|&input| input.into()).collect(),
             budget: NodeBudget::default(),

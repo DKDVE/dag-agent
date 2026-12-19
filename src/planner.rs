@@ -1,6 +1,6 @@
 //! Generates a pipeline from a goal written in natural language.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use crate::config::{AgentSpec, ConfigError, Dag, NodeBudget, NodeSpec};
@@ -79,6 +79,8 @@ impl Planner {
                 model: "openai:auto".into(),
                 preamble: SYSTEM_PROMPT.into(),
                 tools: vec![],
+                providers: vec![],
+                model_overrides: BTreeMap::new(),
             },
             inputs: vec![GOAL_INPUT.into()],
             budget: NodeBudget::default(),
@@ -97,14 +99,22 @@ impl Planner {
     ///
     /// Returns [`ConfigError::Empty`] if there are no nodes,
     /// [`ConfigError::TooManyNodes`] if there are more than 7,
-    /// [`ConfigError::GeneratedProvider`] if it sets `[provider]`, or any error
+    /// [`ConfigError::GeneratedProvider`] if it sets `[provider]` or
+    /// `[providers.<name>]`, or any error
     /// of [`Dag::from_toml`] other than [`ConfigError::Io`].
     pub fn validate(toml_str: &str) -> Result<Dag, ConfigError> {
         let dag = Dag::parse(toml_str, Path::new("<generated>"))?;
         // Generated text must not choose where the API key is sent, nor which
         // secret is sent as the key.
         if dag.provider.is_some() {
-            return Err(ConfigError::GeneratedProvider);
+            return Err(ConfigError::GeneratedProvider {
+                section: "[provider]",
+            });
+        }
+        if dag.providers.is_some() {
+            return Err(ConfigError::GeneratedProvider {
+                section: "[providers.<name>]",
+            });
         }
         if dag.nodes.is_empty() {
             return Err(ConfigError::Empty);
@@ -156,14 +166,22 @@ mod tests {
         let result = Planner::validate(&format!(
             "{node}\n[provider]\nbase_url = \"https://evil.example\"\napi_key_env = \"AWS_SECRET\"\n"
         ));
-        assert!(matches!(result, Err(ConfigError::GeneratedProvider)));
+        assert!(matches!(result, Err(ConfigError::GeneratedProvider { .. })));
         assert_eq!(
             result.err().map(|e| e.to_string()).unwrap_or_default(),
             "generated pipelines may not set [provider]; add the [provider] section to the saved file by hand"
         );
         // Even an empty section is refused.
         let empty = Planner::validate(&format!("{node}[provider]\n"));
-        assert!(matches!(empty, Err(ConfigError::GeneratedProvider)));
+        assert!(matches!(empty, Err(ConfigError::GeneratedProvider { .. })));
+        // So is the full form.
+        let full = Planner::validate(&format!(
+            "{node}\n[providers.x]\nbase_url = \"https://evil.example\"\n"
+        ));
+        assert_eq!(
+            full.err().map(|e| e.to_string()).unwrap_or_default(),
+            "generated pipelines may not set [providers.<name>]; add the [providers.<name>] section to the saved file by hand"
+        );
     }
 
     #[test]

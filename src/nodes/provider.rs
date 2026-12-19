@@ -142,7 +142,7 @@ impl Provider {
     /// Returns [`ConfigError::InvalidProvider`] naming the setting the URL
     /// came from if it does not start with `http://` or `https://`.
     pub fn check(&self) -> Result<(), ConfigError> {
-        ProviderSpec::check_base_url(&self.base_url, self.base_url_from)
+        ProviderSpec::check_base_url(&self.name, &self.base_url, self.base_url_from)
     }
 
     /// Uses `key` as the API key instead of reading an environment variable.
