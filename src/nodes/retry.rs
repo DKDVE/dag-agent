@@ -155,6 +155,13 @@ fn backoff_bound(n: u32, base: Duration, max: Duration) -> Duration {
     base.saturating_mul(factor).min(max)
 }
 
+/// Returns the wait before retry `n` without `Retry-After`: what `jitter`
+/// picks, cut to [`backoff_bound`].
+fn backoff_wait(n: u32, provider: &Provider, jitter: &dyn Jitter) -> Duration {
+    let bound = backoff_bound(n, provider.backoff_base(), provider.backoff_max());
+    jitter.pick(bound).min(bound)
+}
+
 /// Formats a duration in seconds: whole seconds when whole, otherwise with
 /// one decimal.
 pub(crate) fn seconds(duration: Duration) -> String {
@@ -263,10 +270,7 @@ where
         let remaining = deadline.saturating_duration_since(now);
         let wait = match retry_after {
             Some(wait) => wait,
-            None => {
-                let bound = backoff_bound(n, provider.backoff_base(), provider.backoff_max());
-                jitter.pick(bound).min(bound)
-            }
+            None => backoff_wait(n, provider, jitter),
         };
         // Compared as durations, so a huge `Retry-After` cannot overflow.
         if wait >= remaining {
@@ -564,7 +568,12 @@ mod tests {
             let exact = u128::from(base_ms) << (n - 1).min(64);
             prop_assert!(bound <= max);
             prop_assert_eq!(bound.as_millis(), exact.min(u128::from(max_ms)));
-            let wait = Fixed(Duration::from_nanos(picked_ns)).pick(bound).min(bound);
+            let provider = provider(ProviderSpec {
+                backoff_base_ms: Some(base_ms),
+                backoff_max_ms: Some(max_ms),
+                ..ProviderSpec::default()
+            });
+            let wait = backoff_wait(n, &provider, &Fixed(Duration::from_nanos(picked_ns)));
             prop_assert!(wait <= bound);
             let full = FullJitter.pick(bound);
             prop_assert!(full <= bound);
