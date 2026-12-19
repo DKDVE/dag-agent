@@ -28,7 +28,11 @@ import tomllib
 NO_INPUTS_PROMPT = "Complete the task described in your instructions."
 DEFAULT_BUDGET = {"max_tokens": 4096, "max_tool_calls": 10, "timeout_ms": 60_000}
 U32_MAX = 2**32 - 1
-U64_MAX = 2**64 - 1
+# The toml crate reads integers as i64 first, so larger ones are rejected.
+I64_MAX = 2**63 - 1
+# Characters Rust's `str::trim` removes (Unicode White_Space); `str.strip()`
+# would also remove \x1c-\x1f, which Rust keeps.
+RUST_WHITESPACE = "\t\n\x0b\x0c\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
 
 
 class PipelineError(Exception):
@@ -83,7 +87,7 @@ def parse_node(table, position):
     for field, value in given.items():
         if field not in DEFAULT_BUDGET:
             raise PipelineError("%s: unknown budget field `%s`" % (where, field))
-        maximum = U64_MAX if field == "timeout_ms" else U32_MAX
+        maximum = I64_MAX if field == "timeout_ms" else U32_MAX
         budget[field] = require_int(value, field, where, maximum)
 
     return {
@@ -119,7 +123,7 @@ def load_pipeline(path):
         ids.add(node["id"])
     for node in nodes:
         prefix, _, name = node["model"].partition(":")
-        if prefix != "openai" or not name.strip():
+        if prefix != "openai" or not name.strip(RUST_WHITESPACE):
             raise PipelineError("node `%s`: unsupported model prefix `%s`" % (node["id"], prefix))
         for input_id in node["inputs"]:
             if input_id not in ids:
@@ -191,11 +195,17 @@ def cache_key(node, user_input):
     return hashlib.sha256("|".join(fields).encode("utf-8")).hexdigest()
 
 
-def reject_duplicates(pairs):
+class JsonObject(dict):
+    """A JSON object that remembers which of its field names were repeated."""
+
+    duplicated = frozenset()
+
+
+def record_duplicates(pairs):
     names = [name for name, _ in pairs]
-    if len(set(names)) != len(names):
-        raise ValueError("duplicate field")
-    return dict(pairs)
+    value = JsonObject(pairs)
+    value.duplicated = frozenset(n for n in names if names.count(n) > 1)
+    return value
 
 
 def reject_constant(name):
@@ -210,7 +220,7 @@ def parse_entry(line):
     try:
         value = json.loads(
             line.decode("utf-8"),
-            object_pairs_hook=reject_duplicates,
+            object_pairs_hook=record_duplicates,
             parse_constant=reject_constant,
         )
     except (ValueError, RecursionError):
@@ -219,6 +229,9 @@ def parse_entry(line):
     if isinstance(value, list) and len(value) == len(ENTRY_FIELDS):
         value = dict(zip(ENTRY_FIELDS, value))
     if not isinstance(value, dict):
+        return None
+    # serde rejects a repeated entry field; other fields are ignored unchecked.
+    if getattr(value, "duplicated", frozenset()) & set(ENTRY_FIELDS):
         return None
     if not all(isinstance(value.get(field), str) for field in ENTRY_FIELDS):
         return None

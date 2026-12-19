@@ -32,6 +32,11 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 BASE_URL = "http://localhost:3001/v1"
 NO_INPUTS_PROMPT = "Complete the task described in your instructions."
 U32_MAX = 2**32 - 1
+# The toml crate reads integers as i64 first, so larger ones are rejected.
+I64_MAX = 2**63 - 1
+# Characters Rust's `str::trim` removes (Unicode White_Space); `str.strip()`
+# would also remove \x1c-\x1f, which Rust keeps.
+RUST_WHITESPACE = "\t\n\x0b\x0c\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
 
 
 # --- Config ------------------------------------------------------------------
@@ -41,7 +46,7 @@ class Budget(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     max_tokens: int = Field(4096, ge=0, le=U32_MAX)
     max_tool_calls: int = Field(10, ge=0, le=U32_MAX)
-    timeout_ms: int = Field(60_000, ge=0, le=2**64 - 1)
+    timeout_ms: int = Field(60_000, ge=0, le=I64_MAX)
 
 
 class Tool(BaseModel):
@@ -63,7 +68,7 @@ class Node(BaseModel):
     @classmethod
     def openai_model(cls, model: str) -> str:
         prefix, _, name = model.partition(":")
-        if prefix != "openai" or not name.strip():
+        if prefix != "openai" or not name.strip(RUST_WHITESPACE):
             raise ValueError(f"unsupported model prefix `{prefix}` (expected 'openai:')")
         return model
 
@@ -134,10 +139,17 @@ def layers_of(nodes: list[Node]) -> list[list[Node]]:
 # --- Response cache ------------------------------------------------------------
 
 
-def _unique_fields(pairs):
-    if len({name for name, _ in pairs}) != len(pairs):
-        raise ValueError("duplicate field")
-    return dict(pairs)
+class _Object(dict):
+    """A JSON object that remembers which of its field names were repeated."""
+
+    repeated: frozenset = frozenset()
+
+
+def _object(pairs):
+    names = [name for name, _ in pairs]
+    value = _Object(pairs)
+    value.repeated = frozenset(n for n in names if names.count(n) > 1)
+    return value
 
 
 def _finite_only(name):
@@ -162,13 +174,16 @@ class ResponseCache:
         try:
             value = json.loads(
                 raw.decode("utf-8"),
-                object_pairs_hook=_unique_fields,
+                object_pairs_hook=_object,
                 parse_constant=_finite_only,
             )
         except (ValueError, RecursionError):
             return None
         if isinstance(value, list) and len(value) == len(cls.FIELDS):
             value = dict(zip(cls.FIELDS, value))
+        # serde rejects a repeated entry field; other fields are ignored unchecked.
+        if isinstance(value, _Object) and value.repeated & set(cls.FIELDS):
+            return None
         if isinstance(value, dict) and all(isinstance(value.get(f), str) for f in cls.FIELDS):
             return value
         return None

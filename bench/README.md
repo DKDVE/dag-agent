@@ -13,7 +13,14 @@ published crate.
 
 All three read `pipeline.toml` and the JSONL cache, compute the same SHA-256
 cache keys and print byte-identical output for `--validate` and `--replay`.
-None of them contacts a provider: a cache miss is an error.
+None of them contacts a provider: a cache miss is an error. One difference in how
+they work: dag-agent re-reads the cache file for every node, while both
+baselines read it once. With three small responses that costs little, but it
+favours the baselines, not dag-agent.
+
+Known differences in edge cases, none of which occur in `pipeline.toml` or
+`ci/baseline.jsonl`: a cache line with a lone surrogate escape such as
+`"\ud800"` is skipped by dag-agent and accepted by the baselines.
 
 ## The one command
 
@@ -30,7 +37,9 @@ python3 bench/compare.py stability bench1.json bench2.json
 ```
 
 The script exits non-zero only when setup fails (a missing tool, venv creation,
-`pip install`) or the three implementations print different bytes. No measured
+`pip install`) or the output check fails: the three implementations print
+different bytes, a measured run exits non-zero, or a replay changes its cache
+copy. No measured
 number ever fails it; `stability` always exits 0.
 
 For the micro-benchmarks of the Rust code alone (topological sort, cache key,

@@ -8,8 +8,9 @@ Usage, from any directory (Linux only, Python 3.11+):
 The first form checks that all three implementations print the same bytes,
 then measures start-up time (fresh process, warm file cache), peak RSS and
 installed size, and writes a Markdown table to stdout. It exits non-zero only
-when setup fails (venv creation, `pip install`, a missing tool) or the outputs
-differ; no measured number ever fails it. The second form compares the timing
+when setup fails (venv creation, `pip install`, a missing tool) or the output
+check fails: outputs differ, a measured run exits non-zero, or a replay changes
+its cache copy. No measured number ever fails it. The second form compares the timing
 medians of two JSON results and always exits 0.
 
 Standard library only. See bench/README.md.
@@ -193,13 +194,18 @@ def measure_once(command: list, rss_file: Path) -> tuple:
         stderr=subprocess.PIPE,
     )
     elapsed = time.perf_counter_ns() - start
+    if result.returncode != 0 and command == ["/bin/true"]:
+        raise SetupError("the /bin/true control run failed")
     if result.returncode != 0:
         raise OutputMismatch(
             f"`{' '.join(command)}` exited with {result.returncode} while measured:\n"
             + result.stderr.decode("utf-8", "replace")
         )
     # GNU time writes only `%M` (KiB) to its own file, never mixed with stderr.
-    kib = int(rss_file.read_text().split()[-1])
+    try:
+        kib = int(rss_file.read_text().split()[-1])
+    except (OSError, ValueError, IndexError) as error:
+        raise SetupError(f"could not read GNU time's peak RSS from {rss_file}: {error}") from error
     return elapsed, kib * 1024
 
 
@@ -257,15 +263,15 @@ def environment(python: Path) -> dict:
         [str(python), "-I", "-c",
          "import platform, sys; print(platform.python_version()); print(sys.base_prefix)"],
         capture_output=True, text=True, check=False,
-    ).stdout.split("\n")
+    ).stdout.splitlines()
     return {
         "cpu_model": cpu,
         "cpu_cores": os.cpu_count(),
         "memory_total_bytes": memory,
         "os": f"{os_name} (kernel {platform.release()})",
         "rustc": rustc,
-        "python_version": probe[0] if probe else "unknown",
-        "python_base_prefix": probe[1] if len(probe) > 1 else "unknown",
+        "python_version": probe[0] if probe and probe[0] else "unknown",
+        "python_base_prefix": probe[1] if len(probe) > 1 and probe[1] else "unknown",
     }
 
 
