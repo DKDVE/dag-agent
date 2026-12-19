@@ -78,7 +78,10 @@ fn bench_cache_key(
         None,
     );
     let cache = ResponseCache::new(baseline.to_path_buf());
-    let Some(research) = rt.block_on(cache.get(&research_key)) else {
+    let Some(research) = rt
+        .block_on(cache.get(&research_key))
+        .context("could not read ci/baseline.jsonl")?
+    else {
         bail!("ci/baseline.jsonl has no response for `researcher`");
     };
     let input = format!("## researcher\n\n{research}");
@@ -152,7 +155,9 @@ fn bench_cache_lookup(c: &mut Criterion, rt: &Runtime, dir: &Path) -> anyhow::Re
     let cases = [("last", SYNTHETIC_LINES - 1), ("first", 0)];
     for (_, line) in cases {
         ensure!(
-            rt.block_on(cache.get(&synthetic_key(line))).is_some(),
+            rt.block_on(cache.get(&synthetic_key(line)))
+                .context("could not read the synthetic cache")?
+                .is_some(),
             "synthetic cache misses line {line}"
         );
     }
