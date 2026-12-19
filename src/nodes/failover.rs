@@ -41,6 +41,9 @@ pub(crate) struct Served<T> {
     pub value: T,
     /// The provider and model that served it.
     pub served_by: ServedBy,
+    /// The event to report when a fallback served it and the reply is
+    /// accepted; `None` when the first provider served it.
+    pub failover: Option<FailoverEvent>,
 }
 
 /// How one finished turn is reported.
@@ -54,6 +57,9 @@ struct Turn {
 }
 
 /// Calls the providers of `failover.route` in order until one answers.
+///
+/// It does not call [`RetryObserver::on_failover`]: a reply from a fallback
+/// carries the event in [`Served::failover`] for the caller to report.
 ///
 /// For each provider, `setup` is called once with the provider and its
 /// model string; it returns the API key read for that provider and the
@@ -108,7 +114,13 @@ where
         let (secret, attempt) = match setup(step.provider, step.model) {
             Ok(turn) => turn,
             Err(error) if several => {
-                let error = with_message(error, |m| format!("{name}: {m}"));
+                // `Provider::check` already names the provider.
+                let named = message(&error).contains(&format!("provider `{name}`"));
+                let error = if named {
+                    error
+                } else {
+                    with_message(error, |m| format!("{name}: {m}"))
+                };
                 return Err(redact_all(after(error, &turns), &secrets));
             }
             Err(error) => return Err(redact_all(error, &secrets)),
@@ -130,21 +142,20 @@ where
         .await;
         let end = match result {
             Ok(value) => {
-                if i > 0 {
-                    if let Some(observer) = observer {
-                        observer.on_failover(&FailoverEvent {
-                            node_id: node_id.to_owned(),
-                            served_by: name.to_owned(),
-                            failed: turns
-                                .iter()
-                                .map(|turn| (turn.provider.clone(), turn.reason.clone()))
-                                .collect(),
-                        });
-                    }
-                }
+                // Reported by the caller once it accepts the reply, so a
+                // reply it rejects (e.g. cut off) prints no warning.
+                let failover = (i > 0).then(|| FailoverEvent {
+                    node_id: node_id.to_owned(),
+                    served_by: name.to_owned(),
+                    failed: turns
+                        .into_iter()
+                        .map(|turn| (turn.provider, turn.reason))
+                        .collect(),
+                });
                 return Ok(Served {
                     value,
                     served_by: ServedBy::new(name, step.model, i > 0),
+                    failover,
                 });
             }
             Err(end) => end,
@@ -404,7 +415,7 @@ mod tests {
                 .map_err(|e| TestCaseError::fail(e.to_string()))?;
             let set = set_of(&timeouts[..n], &max_attempts[..n]);
             let names: Vec<String> = (0..n).map(|i| format!("p{i}")).collect();
-            let (result, log, start, deadline) = runtime.block_on(async {
+            let (result, log, start, deadline, returned) = runtime.block_on(async {
                 let route: Vec<Step<'_>> = names
                     .iter()
                     .filter_map(|name| set.get(name))
@@ -469,14 +480,16 @@ mod tests {
                     },
                 )
                 .await;
+                let returned = Instant::now();
                 let log = log.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                (result, log, start, deadline)
+                (result, log, start, deadline, returned)
             });
             let one_ms = Duration::from_millis(1);
             let ended = log.iter().filter_map(|a| a.end).max().unwrap_or(start);
 
-            // Returns at or before the deadline.
-            prop_assert!(ended <= deadline + one_ms);
+            // Returns at or before the deadline, and no attempt outlives it.
+            prop_assert!(returned <= deadline + one_ms);
+            prop_assert!(ended <= returned);
             // Route order: once a provider's turn ends, it is not contacted again.
             prop_assert!(log.windows(2).all(|w| w[0].provider <= w[1].provider));
             for attempt in &log {

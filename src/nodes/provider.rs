@@ -335,11 +335,15 @@ impl ProviderSet {
                 dag.provider.as_ref().unwrap_or(&shorthand),
             )],
         };
-        let default = providers
+        let index = providers
             .iter()
-            .position(|provider| provider.name() == default)
-            .unwrap_or_default();
-        Ok(Self { providers, default })
+            .position(|provider| provider.name() == default);
+        // `default` was checked against `defined` above, so it is found.
+        debug_assert!(index.is_some(), "default provider `{default}` missing");
+        Ok(Self {
+            providers,
+            default: index.unwrap_or_default(),
+        })
     }
 
     /// Same as [`from_config`](Self::from_config), reading the process

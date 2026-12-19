@@ -234,6 +234,9 @@ impl NodeExecutor for RigNodeExecutor {
                 budget.max_tokens
             )));
         }
+        if let (Some(event), Some(observer)) = (&served.failover, &self.observer) {
+            observer.on_failover(event);
+        }
         Ok(NodeResponse::served(response.output(), served.served_by))
     }
 }
