@@ -930,3 +930,87 @@ async fn quota_exhausted_warns() {
         ["warning: node `a` was served by fallback provider `backup` after `primary` failed (429 insufficient_quota (quota exhausted))"]
     );
 }
+
+// AC3, AC4 — what the cache records, and the offline replay
+
+#[tokio::test]
+async fn cache_records_requested_key_and_served_by() {
+    let a = MockServer::start(vec![Reply::status(503)]).await;
+    let b = MockServer::start(vec![Reply::ok("from backup")]).await;
+    let (output, dir) = run_live(&two_providers(&a, &b), &[], &[]).await;
+    assert!(output.status.success(), "{}", stderr(&output));
+    let lines = cache_lines(dir.path());
+    assert_eq!(lines.len(), 1);
+    let spec = routed(&["primary", "backup"], &[], 60_000);
+    let key = ResponseCache::key_for(&spec, &HashMap::new(), &RunContext::default()).unwrap();
+    assert_eq!(lines[0]["key"], key.key.as_str());
+    assert_eq!(lines[0]["components"]["model"], "openai:auto");
+    assert_eq!(
+        lines[0]["served_by"],
+        serde_json::json!({"provider": "backup", "model": "openai:auto", "fallback": true})
+    );
+}
+
+#[tokio::test]
+async fn failover_response_replays_offline() {
+    let a = MockServer::start(vec![Reply::status(503)]).await;
+    let b = MockServer::start(vec![Reply::ok("from backup")]).await;
+    let (live, dir) = run_live(&two_providers(&a, &b), &[], &[]).await;
+    assert!(live.status.success(), "{}", stderr(&live));
+
+    // Fresh servers for the replay: neither may be contacted.
+    let (a2, b2) = (
+        MockServer::start(vec![Reply::ok("live a")]).await,
+        MockServer::start(vec![Reply::ok("live b")]).await,
+    );
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_dag-agent"));
+    let config = dir.path().join("pipeline.toml");
+    std::fs::write(&config, two_providers(&a2, &b2)).unwrap();
+    let replay = command
+        .arg("--config")
+        .arg(&config)
+        .args(["--replay", "--cache", "run.jsonl"])
+        .current_dir(dir.path())
+        .env_remove("FREELLMAPI_API_KEY")
+        .env_remove("DAG_AGENT_API_KEY")
+        .env_remove("DAG_AGENT_BASE_URL")
+        .output()
+        .await
+        .unwrap();
+    assert!(replay.status.success(), "{}", stderr(&replay));
+    assert_eq!(replay.stdout, live.stdout);
+    assert_eq!((a2.count(), b2.count()), (0, 0));
+}
+
+// AC12 — `--diff` names the serving provider
+
+#[test]
+fn diff_names_serving_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let line = |response: &str, provider: &str, fallback: bool| {
+        serde_json::json!({
+            "version": 1, "key": "k", "node_id": "writer", "response": response, "ts": "t",
+            "served_by": {"provider": provider, "model": "openai:auto", "fallback": fallback},
+        })
+        .to_string()
+    };
+    let (one, two) = (dir.path().join("one.jsonl"), dir.path().join("two.jsonl"));
+    std::fs::write(&one, line("first\n", "primary", false)).unwrap();
+    std::fs::write(&two, line("second\n", "backup", true)).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_dag-agent"))
+        .arg("--diff")
+        .arg(&one)
+        .arg(&two)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("--- writer (run 1, served by `primary`)"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("+++ writer (run 2, served by `backup`)"),
+        "{stdout}"
+    );
+}

@@ -193,15 +193,28 @@ fn input_reason(before: &CacheEntry, after: &CacheEntry) -> String {
     }
 }
 
-/// Writes a unified diff of two responses of one node.
+/// Writes a unified diff of two responses of one node. When either entry
+/// records who served it, each header names the serving provider.
 fn write_response_diff(
     writer: &mut impl Write,
     before: &CacheEntry,
     after: &CacheEntry,
 ) -> io::Result<()> {
     let diff = TextDiff::from_lines(&before.response, &after.response);
-    let old_header = format!("{} (run 1)", before.node_id);
-    let new_header = format!("{} (run 2)", after.node_id);
+    let named = before.served_by.is_some() || after.served_by.is_some();
+    let header = |entry: &CacheEntry, run: u8| {
+        if !named {
+            return format!("{} (run {run})", entry.node_id);
+        }
+        let provider = entry
+            .served_by
+            .as_ref()
+            .map_or("unknown".to_owned(), |served| {
+                format!("`{}`", served.provider)
+            });
+        format!("{} (run {run}, served by {provider})", entry.node_id)
+    };
+    let (old_header, new_header) = (header(before, 1), header(after, 2));
     write!(
         writer,
         "{}",
@@ -214,6 +227,41 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+
+    /// One line for node `n` with `response`, served by `provider` if given.
+    fn line(response: &str, provider: Option<&str>) -> String {
+        let mut line = serde_json::json!({
+            "version": 1, "key": "k", "node_id": "n", "response": response, "ts": "t",
+        });
+        if let Some(provider) = provider {
+            line["served_by"] = serde_json::json!({"provider": provider, "model": "openai:auto"});
+        }
+        format!("{line}\n")
+    }
+
+    fn diff_of(old: &str, new: &str) -> String {
+        let parse = |text| parse_run(text, Path::new("run.jsonl"));
+        let (Ok(old), Ok(new)) = (parse(old), parse(new)) else {
+            panic!("unparsable test input");
+        };
+        let mut out = Vec::new();
+        let _ = write_diff(&mut out, &old, &new);
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    #[test]
+    fn headers_name_the_serving_provider() {
+        let diff = diff_of(&line("a\n", Some("primary")), &line("b\n", Some("backup")));
+        assert!(
+            diff.contains("--- n (run 1, served by `primary`)"),
+            "{diff}"
+        );
+        assert!(diff.contains("+++ n (run 2, served by `backup`)"), "{diff}");
+        let diff = diff_of(&line("a\n", None), &line("b\n", Some("backup")));
+        assert!(diff.contains("--- n (run 1, served by unknown)"), "{diff}");
+        let diff = diff_of(&line("a\n", None), &line("b\n", None));
+        assert!(diff.contains("--- n (run 1)\n"), "{diff}");
+    }
 
     proptest! {
         #[test]
