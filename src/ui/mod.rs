@@ -23,7 +23,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use crate::config::{ConfigError, Dag};
 use crate::engine::{self, NodeExecutor};
-use crate::nodes::{Provider, RetryEvent, RetryObserver, RigNodeExecutor};
+use crate::nodes::{ProviderSet, RetryEvent, RetryObserver, RigNodeExecutor};
 use crate::replay::ResponseCache;
 use crate::state::RunContext;
 use runner::Progress;
@@ -61,7 +61,7 @@ pub struct UiOptions {
 pub fn run(options: UiOptions) -> Result<(), UiError> {
     let dag = Dag::from_toml(&options.config)?;
     let (sender, receiver) = mpsc::unbounded_channel();
-    let live = RigNodeExecutor::with_provider(Provider::from_env(dag.provider.as_ref()))
+    let live = RigNodeExecutor::with_providers(ProviderSet::from_env(&dag)?)
         .with_retry_observer(Arc::new(ChannelRetries(sender)));
     let mut app = App::new(
         dag,
@@ -375,7 +375,9 @@ impl App {
                 self.message = "Pipeline unchanged.".into();
             }
             Ok(dag) => {
-                let provider_changed = dag.provider != self.dag.provider;
+                let provider_changed = dag.provider != self.dag.provider
+                    || dag.providers != self.dag.providers
+                    || dag.default_provider != self.dag.default_provider;
                 self.nodes = pending_nodes(&dag);
                 self.dag = dag;
                 self.enter(Mode::Idle);
@@ -427,9 +429,16 @@ impl App {
             } => {
                 if let Some(node) = self.node_mut(&node_id) {
                     node.duration = Some(duration);
-                    (node.status, node.output) = match result {
-                        Ok(output) => (NodeStatus::Done, Some(output)),
-                        Err(error) => (NodeStatus::Failed, Some(error.to_string())),
+                    (node.status, node.output, node.served_by) = match result {
+                        Ok(response) => {
+                            // Only a fallback is worth pointing out.
+                            let fallback = response
+                                .served_by
+                                .filter(|served_by| served_by.fallback)
+                                .map(|served_by| served_by.provider);
+                            (NodeStatus::Done, Some(response.output), fallback)
+                        }
+                        Err(error) => (NodeStatus::Failed, Some(error.to_string()), None),
                     };
                 }
             }
@@ -694,6 +703,36 @@ mod tests {
         assert_eq!(app.nodes[0].retries, 2);
         assert!(shown.contains("↻2"), "{shown}");
         assert!(shown.contains("Retries: 2"), "{shown}");
+        Ok(())
+    }
+
+    #[test]
+    fn served_by_is_shown() -> Result<(), UiError> {
+        use crate::engine::{NodeResponse, ServedBy};
+        let (_dir, mut app) = app()?;
+        app.mode = Mode::Running;
+        for (node_id, fallback) in [("researcher", true), ("writer", false)] {
+            app.apply(Progress::Started {
+                node_id: node_id.into(),
+                prompt: "prompt".into(),
+            });
+            app.apply(Progress::Finished {
+                node_id: node_id.into(),
+                result: Ok(NodeResponse::served(
+                    "answer",
+                    ServedBy::new(
+                        if fallback { "backup" } else { "default" },
+                        "openai:auto",
+                        fallback,
+                    ),
+                )),
+                duration: Duration::ZERO,
+            });
+        }
+        assert_eq!(app.nodes[0].served_by.as_deref(), Some("backup"));
+        assert_eq!(app.nodes[1].served_by, None);
+        let shown = screen(&mut app)?;
+        assert!(shown.contains("Served by: backup (fallback)"), "{shown}");
         Ok(())
     }
 

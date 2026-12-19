@@ -58,6 +58,7 @@
 - Never edit ci/baseline.jsonl or ci/expected.txt (a hook blocks it); a person re-records them
 - Every feature is judged on three goals: faster, reliable, lightweight. A cost to one needs a containment plan (e.g. a Cargo feature off by default)
 - Claims that Rust helps must be specific and measurable; LLM latency is network-bound and Rust does not change it
+- Plans do not estimate binary-size growth; the build measures the stripped release binary before and after and records both numbers in the spec
 
 ## Testing
 - Unit tests at bottom of each module (#[cfg(test)] mod tests)

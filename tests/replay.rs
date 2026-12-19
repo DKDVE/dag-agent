@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use dag_agent::config::{AgentSpec, NodeBudget, NodeSpec};
-use dag_agent::engine::{NodeError, NodeExecutor};
+use dag_agent::engine::{NodeError, NodeExecutor, NodeResponse};
 use dag_agent::nodes::MockNodeExecutor;
 use dag_agent::replay::{CachedExecutor, ResponseCache};
 use dag_agent::state::RunContext;
@@ -24,7 +24,7 @@ impl NodeExecutor for CountingExecutor {
         spec: &NodeSpec,
         inputs: &HashMap<String, String>,
         ctx: &RunContext,
-    ) -> Result<String, NodeError> {
+    ) -> Result<NodeResponse, NodeError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.inner.execute(spec, inputs, ctx).await
     }
@@ -37,6 +37,8 @@ fn writer() -> NodeSpec {
             model: "openai:auto".into(),
             preamble: "p".into(),
             tools: vec![],
+            providers: vec![],
+            model_overrides: Default::default(),
         },
         inputs: vec!["researcher".into()],
         budget: NodeBudget::default(),

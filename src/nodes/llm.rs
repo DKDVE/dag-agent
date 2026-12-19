@@ -13,11 +13,12 @@ use rig::run::PromptError;
 use rig::AgentBuilder;
 
 use crate::config::NodeSpec;
-use crate::engine::{self, NodeError, NodeExecutor};
+use crate::engine::{self, NodeError, NodeExecutor, NodeResponse};
 use crate::state::RunContext;
 
-use super::provider::Provider;
-use super::retry::{call_with_retries, redact_error, FullJitter, Jitter, Retries, RetryObserver};
+use super::failover::{call_with_failover, Failover, Step};
+use super::provider::{Provider, ProviderSet};
+use super::retry::{FullJitter, Jitter, RetryObserver};
 
 /// User message for nodes without inputs, since providers require one.
 const NO_INPUTS_PROMPT: &str = "Complete the task described in your instructions.";
@@ -27,8 +28,8 @@ const MAX_DOCUMENT_CHARS: usize = 8000;
 
 /// Runs nodes against an OpenAI-compatible endpoint.
 ///
-/// The endpoint, API key variable and retry settings come from a
-/// [`Provider`]. The API key is read each time a node runs. Connection errors,
+/// The endpoints, API key variables and retry settings come from a
+/// [`ProviderSet`]. The API key is read each time a node runs. Connection errors,
 /// 429 and 5xx replies are retried with backoff within the node's time
 /// budget.
 ///
@@ -36,7 +37,7 @@ const MAX_DOCUMENT_CHARS: usize = 8000;
 /// callers that need reproducible runs must put a cache in front of it.
 #[derive(Clone)]
 pub struct RigNodeExecutor {
-    provider: Provider,
+    providers: ProviderSet,
     /// Picks the wait before each retry.
     jitter: Arc<dyn Jitter>,
     /// Told about each retry, if set.
@@ -52,10 +53,17 @@ impl RigNodeExecutor {
         Self::with_provider(Provider::default())
     }
 
-    /// Creates an executor that sends its requests to `provider`.
+    /// Creates an executor that sends its requests to `provider`, the only
+    /// provider of its set.
     pub fn with_provider(provider: Provider) -> Self {
+        Self::with_providers(ProviderSet::from(provider))
+    }
+
+    /// Creates an executor for the providers of `providers`. A node without a
+    /// `providers` list uses the set's default.
+    pub fn with_providers(providers: ProviderSet) -> Self {
         Self {
-            provider,
+            providers,
             jitter: Arc::new(FullJitter),
             observer: None,
             http: None,
@@ -83,14 +91,20 @@ impl RigNodeExecutor {
         self
     }
 
-    /// Returns the provider this executor sends its requests to.
+    /// Returns the default provider: the one a node without a `providers`
+    /// list sends its requests to.
     pub fn provider(&self) -> &Provider {
-        &self.provider
+        self.providers.default_provider()
     }
 
-    /// Builds the client for the provider's endpoint, with the API key `key`.
-    fn build_client(&self, key: &str) -> OpenAI {
-        let config = OpenAIConfig::new(key).with_base_url(self.provider.base_url());
+    /// Returns every provider this executor may send requests to.
+    pub fn providers(&self) -> &ProviderSet {
+        &self.providers
+    }
+
+    /// Builds the client for `provider`'s endpoint, with the API key `key`.
+    fn build_client(&self, provider: &Provider, key: &str) -> OpenAI {
+        let config = OpenAIConfig::new(key).with_base_url(provider.base_url());
         match &self.http {
             Some(http) => config.connect(http.clone()),
             None => config.client(),
@@ -107,7 +121,7 @@ impl Default for RigNodeExecutor {
 impl fmt::Debug for RigNodeExecutor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RigNodeExecutor")
-            .field("provider", &self.provider)
+            .field("providers", &self.providers)
             .field("retry_observer", &self.observer.is_some())
             .field("custom_transport", &self.http.is_some())
             .finish()
@@ -121,82 +135,95 @@ impl NodeExecutor for RigNodeExecutor {
     /// A node without inputs is sent the run's source document instead, if there
     /// is one, cut off after 8000 characters.
     ///
+    /// The node's providers are tried in order (its `providers` list, or the
+    /// default provider), each with its own retries, until one answers; a
+    /// fallback provider is sent its `model_overrides` entry if it has one.
+    /// 401, 403 and other 4xx errors except 429 fail the node without trying
+    /// another provider.
+    ///
     /// # Errors
     ///
-    /// - [`NodeError::ProviderError`] if the provider is unsupported, the base
-    ///   URL is not `http://` or `https://`, the API key is missing, the
-    ///   request fails for good, retries run out, or a wait before a retry
-    ///   would end past the node's deadline. Every exact copy of the API key
-    ///   in an error message is replaced with `<redacted>`.
-    /// - [`NodeError::ValidationError`] if the model name is empty, an input is
-    ///   missing, or the node declares tools, which have no implementation yet.
+    /// - [`NodeError::ProviderError`] if the provider is unsupported, a base
+    ///   URL is not `http://` or `https://`, an API key is missing, the
+    ///   request fails for good, or every provider's turn ended without a
+    ///   reply (retries used up, an exhausted quota, or a wait that would end
+    ///   past the node's deadline). With several providers the message
+    ///   starts `all providers failed: ` and names each. Every exact copy of
+    ///   an API key in an error message is replaced with `<redacted>`.
+    /// - [`NodeError::ValidationError`] if a model name is empty, a provider
+    ///   in the route is not in this executor's set, an input is missing, or
+    ///   the node declares tools, which have no implementation yet.
     /// - [`NodeError::BudgetExhausted`] if the reply is cut off at
     ///   `budget.max_tokens` or the tool-call limit is reached.
-    /// - [`NodeError::Timeout`] if an attempt gets no reply before its cap or
-    ///   the node's deadline ([`engine::deadline_for`]); it is not retried.
+    /// - [`NodeError::Timeout`] if the last provider's attempt gets no reply
+    ///   before its cap or the node's deadline ([`engine::deadline_for`]), or
+    ///   the budget runs out before its turn; it names the attempts per
+    ///   provider. A timeout is never retried on the same provider.
     async fn execute(
         &self,
         spec: &NodeSpec,
         inputs: &HashMap<String, String>,
         ctx: &RunContext,
-    ) -> Result<String, NodeError> {
-        let model = parse_model(&spec.agent.model)?;
+    ) -> Result<NodeResponse, NodeError> {
+        let default = self.providers.default_provider().name();
+        let mut route = Vec::new();
+        for (name, model) in spec.agent.route(default) {
+            let provider = self.providers.get(name).ok_or_else(|| {
+                NodeError::ValidationError(format!("provider `{name}` is not configured"))
+            })?;
+            // Every model is checked before any call is made.
+            parse_model(model)?;
+            route.push(Step { provider, model });
+        }
         if let Some(tool) = spec.agent.tools.first() {
             return Err(NodeError::ValidationError(format!(
                 "tool `{}` has no implementation",
                 tool.name
             )));
         }
-        let prompt = user_message(spec, inputs, ctx)?;
-        self.provider
-            .check()
-            .map_err(|error| NodeError::ProviderError(error.to_string()))?;
-        let key = self.provider.api_key(&|name| std::env::var(name))?;
-        // Provider replies are relayed in error messages, and some echo the key.
-        self.call(spec, model, prompt, &key)
-            .await
-            .map_err(|error| redact_error(error, &key))
-    }
-}
-
-impl RigNodeExecutor {
-    /// Makes the node's LLM call with `key`, retrying as configured.
-    async fn call(
-        &self,
-        spec: &NodeSpec,
-        model: &str,
-        prompt: String,
-        key: &str,
-    ) -> Result<String, NodeError> {
-        let client = self.build_client(key);
+        let prompt: Arc<str> = Arc::from(user_message(spec, inputs, ctx)?);
 
         let budget = &spec.budget;
         // One model call per round of tool calls, plus one for the final answer.
         let max_turns = usize::try_from(budget.max_tool_calls)
             .unwrap_or(usize::MAX)
             .saturating_add(1);
-        // Chat Completions rather than rig's default Responses API, which
-        // OpenAI-compatible servers often lack.
-        let agent = AgentBuilder::new(client.chat(model))
-            .preamble(&spec.agent.preamble)
-            .max_tokens(u64::from(budget.max_tokens))
-            .default_max_turns(max_turns)
-            .build();
-
-        let response = call_with_retries(
-            Retries {
-                provider: &self.provider,
+        let served = call_with_failover(
+            Failover {
+                route: &route,
                 deadline: engine::deadline_for(spec),
-                providers_left: 1,
                 jitter: self.jitter.as_ref(),
                 observer: self.observer.as_deref(),
                 node_id: &spec.id,
-                secret: key,
             },
-            || agent.prompt(prompt.as_str()).run(),
+            |provider, model| {
+                provider
+                    .check()
+                    .map_err(|error| NodeError::ProviderError(error.to_string()))?;
+                // Read when this provider's turn starts, so an unused fallback
+                // needs no key. A missing key is configuration, not an outage.
+                let key = provider.api_key(&|name| std::env::var(name))?;
+                let client = self.build_client(provider, &key);
+                // Chat Completions rather than rig's default Responses API,
+                // which OpenAI-compatible servers often lack.
+                let agent = Arc::new(
+                    AgentBuilder::new(client.chat(parse_model(model)?))
+                        .preamble(&spec.agent.preamble)
+                        .max_tokens(u64::from(budget.max_tokens))
+                        .default_max_turns(max_turns)
+                        .build(),
+                );
+                let prompt = Arc::clone(&prompt);
+                let attempt = move || {
+                    let (agent, prompt) = (Arc::clone(&agent), Arc::clone(&prompt));
+                    async move { agent.prompt(&*prompt).run().await }
+                };
+                Ok((key, attempt))
+            },
         )
         .await?;
 
+        let response = served.value;
         let finish_reason = response
             .completion_calls()
             .last()
@@ -207,7 +234,10 @@ impl RigNodeExecutor {
                 budget.max_tokens
             )));
         }
-        Ok(response.output())
+        if let (Some(event), Some(observer)) = (&served.failover, &self.observer) {
+            observer.on_failover(event);
+        }
+        Ok(NodeResponse::served(response.output(), served.served_by))
     }
 }
 
@@ -310,6 +340,8 @@ mod tests {
                 model: "openai:auto".into(),
                 preamble: "p".into(),
                 tools: vec![],
+                providers: vec![],
+                model_overrides: Default::default(),
             },
             inputs: inputs.iter().map(|&input| input.into()).collect(),
             budget: NodeBudget::default(),

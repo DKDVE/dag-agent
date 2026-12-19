@@ -38,7 +38,7 @@ Items are worked on in this order. The backlog, with evidence from the code, is 
 | 00 | Evidence for "why Rust" (benchmarks) | [00-why-rust-benchmarks.md](00-why-rust-benchmarks.md) | Done |
 | 01 | Per-node input hashing | [01-per-node-input-hashing.md](01-per-node-input-hashing.md) | Done |
 | 02 | Configurable provider, retries and backoff | [02-provider-config-retries.md](02-provider-config-retries.md) | Done |
-| 03 | Multi-provider failover | [03-multi-provider-failover.md](03-multi-provider-failover.md) | Plan approved |
+| 03 | Multi-provider failover | [03-multi-provider-failover.md](03-multi-provider-failover.md) | Done |
 | 04 | Iterative plan refinement | [04-iterative-plan-refinement.md](04-iterative-plan-refinement.md) | Approved |
 | 05 | Toolchain and build hygiene | [05-toolchain-build-hygiene.md](05-toolchain-build-hygiene.md) | Approved |
 | 08 | Load the cache once (in-memory index) | — | Not started |

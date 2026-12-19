@@ -5,6 +5,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use anyhow::{ensure, Context};
@@ -14,8 +15,8 @@ use clap::{Parser, Subcommand};
 use dag_agent::config::{Dag, NodeSpec};
 use dag_agent::engine::{self, NodeOutput};
 use dag_agent::nodes::{
-    KeyLookup, Provider, RetryEvent, RetryObserver, RigNodeExecutor, API_KEY_VAR,
-    LEGACY_API_KEY_VAR,
+    FailoverEvent, KeyLookup, Provider, ProviderSet, RetryEvent, RetryObserver, RigNodeExecutor,
+    API_KEY_VAR, LEGACY_API_KEY_VAR,
 };
 use dag_agent::planner::Planner;
 use dag_agent::replay::{CachedExecutor, ResponseCache};
@@ -48,7 +49,7 @@ struct Cli {
         long,
         num_args = 2,
         value_names = ["FILE1", "FILE2"],
-        conflicts_with_all = ["config", "input", "validate", "ui", "replay", "verbose", "cache"]
+        conflicts_with_all = ["config", "input", "validate", "ui", "replay", "verbose", "cache", "strict"]
     )]
     diff: Option<Vec<PathBuf>>,
 
@@ -59,6 +60,10 @@ struct Cli {
     /// Use response cache (offline re-run)
     #[arg(long)]
     replay: bool,
+
+    /// Exit with 3 if any node was served by a fallback provider
+    #[arg(long, conflicts_with_all = ["validate", "ui"])]
+    strict: bool,
 
     /// Print each node's input/output to stderr
     #[arg(long)]
@@ -124,12 +129,12 @@ async fn main() -> anyhow::Result<ExitCode> {
     // Loaded before the UI takes over the terminal, so a bad file and the
     // deprecation warning stay visible.
     let dag = Dag::from_toml(&config).context("could not load the pipeline")?;
-    let provider = Provider::from_env(dag.provider.as_ref());
+    let providers = ProviderSet::from_env(&dag).context("invalid provider settings")?;
     if cli.ui {
         // `DAG_AGENT_BASE_URL` is checked before the UI takes over the
         // terminal; the TOML's own `base_url` was checked when it loaded.
-        provider.check().context("invalid provider settings")?;
-        warn_legacy_key(&provider);
+        providers.check().context("invalid provider settings")?;
+        warn_legacy_key(&providers);
         ui::run(UiOptions {
             config,
             cache: cache_path,
@@ -145,17 +150,19 @@ async fn main() -> anyhow::Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
 
-    warn_legacy_key(&provider);
-    check_run_mode(cli.replay, &cache_path, &provider)?;
+    warn_legacy_key(&providers);
+    check_run_mode(cli.replay, &cache_path, &providers)?;
     if cli.verbose {
         eprintln!("seed: {}", cli.seed);
         eprintln!("cache: {}", cache_path.display());
     }
 
-    let mut llm = RigNodeExecutor::with_provider(provider);
-    if cli.verbose {
-        llm = llm.with_retry_observer(Arc::new(StderrRetries));
-    }
+    let events = Arc::new(StderrEvents {
+        verbose: cli.verbose,
+        failovers: AtomicUsize::new(0),
+    });
+    let llm = RigNodeExecutor::with_providers(providers)
+        .with_retry_observer(Arc::clone(&events) as Arc<dyn RetryObserver>);
     // Live runs also go through the cache: that is what records the responses
     // a later `--replay` reads.
     let executor = CachedExecutor::new(Box::new(llm), ResponseCache::new(cache_path));
@@ -169,8 +176,24 @@ async fn main() -> anyhow::Result<ExitCode> {
     }
     write_final_outputs(&mut io::stdout().lock(), &dag.nodes, &outputs)
         .context("could not write to stdout")?;
+    // The run has gone to the end, so the cache holds every answer.
+    let failovers = events.failovers.load(Ordering::Relaxed);
+    if cli.strict && failovers > 0 {
+        let nodes = if failovers == 1 {
+            "1 node was".to_owned()
+        } else {
+            format!("{failovers} nodes were")
+        };
+        eprintln!("error: --strict: {nodes} served by a fallback provider");
+        return Ok(ExitCode::from(STRICT_EXIT_CODE));
+    }
     Ok(ExitCode::SUCCESS)
 }
+
+/// Exit code of a run that `--strict` fails because a fallback provider
+/// served a node; 1 is an error or `--diff` finding differences, 2 a usage
+/// error.
+const STRICT_EXIT_CODE: u8 = 3;
 
 /// Reads the source document passed with `--input`.
 fn read_document(path: &Path) -> anyhow::Result<String> {
@@ -185,10 +208,10 @@ fn read_document(path: &Path) -> anyhow::Result<String> {
 async fn plan(goal: &str, output: Option<&Path>) -> anyhow::Result<()> {
     let cache_path = default_cache_path("plan");
     // A goal has no pipeline file, so only `DAG_AGENT_BASE_URL` can move it.
-    let provider = Provider::from_env(None);
-    warn_legacy_key(&provider);
-    check_run_mode(false, &cache_path, &provider)?;
-    let llm = Box::new(RigNodeExecutor::with_provider(provider));
+    let providers = ProviderSet::from(Provider::from_env(None));
+    warn_legacy_key(&providers);
+    check_run_mode(false, &cache_path, &providers)?;
+    let llm = Box::new(RigNodeExecutor::with_providers(providers));
     let planner = Planner::new(if output.is_some() {
         Box::new(CachedExecutor::new(
             llm,
@@ -248,20 +271,36 @@ fn default_cache_path(kind: &str) -> PathBuf {
     PathBuf::from(format!("runs/{kind}_{timestamp}.jsonl"))
 }
 
-/// Prints one line per retry to stderr, as it happens (`--verbose`).
-struct StderrRetries;
+/// Prints one line per retry to stderr as it happens, under `--verbose`,
+/// and one warning per node a fallback provider served, always.
+struct StderrEvents {
+    verbose: bool,
+    /// Nodes served by a fallback provider so far, for `--strict`.
+    failovers: AtomicUsize,
+}
 
-impl RetryObserver for StderrRetries {
+impl RetryObserver for StderrEvents {
     fn on_retry(&self, event: &RetryEvent) {
+        if self.verbose {
+            eprintln!("{event}");
+        }
+    }
+
+    fn on_failover(&self, event: &FailoverEvent) {
+        self.failovers.fetch_add(1, Ordering::Relaxed);
         eprintln!("{event}");
     }
 }
 
-/// Prints a deprecation warning if the API key comes from the old variable.
+/// Prints a deprecation warning, at most once, if any provider's API key
+/// comes from the old variable.
 ///
 /// Called once per run by `main`; the library itself never prints.
-fn warn_legacy_key(provider: &Provider) {
-    if provider.lookup_key(&|name| std::env::var(name)) == KeyLookup::Legacy {
+fn warn_legacy_key(providers: &ProviderSet) {
+    let legacy = providers
+        .iter()
+        .any(|provider| provider.lookup_key(&|name| std::env::var(name)) == KeyLookup::Legacy);
+    if legacy {
         eprintln!("warning: {LEGACY_API_KEY_VAR} is deprecated; set {API_KEY_VAR} instead");
     }
 }
@@ -272,7 +311,7 @@ fn warn_legacy_key(provider: &Provider) {
 /// silently return old responses. A replay needs no API key and no valid
 /// endpoint if its cache file exists; should a response be missing from it,
 /// the node reports the problem.
-fn check_run_mode(replay: bool, cache_path: &Path, provider: &Provider) -> anyhow::Result<()> {
+fn check_run_mode(replay: bool, cache_path: &Path, providers: &ProviderSet) -> anyhow::Result<()> {
     let cache_exists = cache_path
         .try_exists()
         .with_context(|| format!("could not access cache file `{}`", cache_path.display()))?;
@@ -282,7 +321,7 @@ fn check_run_mode(replay: bool, cache_path: &Path, provider: &Provider) -> anyho
     // Like the key, the endpoint matters only once a live call may be made.
     // `DAG_AGENT_BASE_URL` is checked here, before any node runs; the TOML's
     // own `base_url` was checked when the pipeline loaded.
-    provider.check().context("invalid provider settings")?;
+    providers.check().context("invalid provider settings")?;
     ensure!(
         !cache_exists,
         "cache file `{}` already exists. Pass --replay to reuse it, or choose another --cache path.",
@@ -294,8 +333,18 @@ fn check_run_mode(replay: bool, cache_path: &Path, provider: &Provider) -> anyho
             cache_path.display()
         );
     }
-    if let KeyLookup::Missing { name, .. } = provider.lookup_key(&|name| std::env::var(name)) {
-        anyhow::bail!("{name} not set. Export it to run live LLM calls.");
+    // Every defined provider, not only those some node lists: any of them
+    // may be reached once a node fails over.
+    for provider in providers.iter() {
+        if let KeyLookup::Missing { name, .. } = provider.lookup_key(&|name| std::env::var(name)) {
+            if providers.len() > 1 {
+                anyhow::bail!(
+                    "{name} not set (provider `{}`). Export it to run live LLM calls.",
+                    provider.name()
+                );
+            }
+            anyhow::bail!("{name} not set. Export it to run live LLM calls.");
+        }
     }
     Ok(())
 }

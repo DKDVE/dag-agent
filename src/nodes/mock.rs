@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use async_trait::async_trait;
 
 use crate::config::NodeSpec;
-use crate::engine::{NodeError, NodeExecutor};
+use crate::engine::{NodeError, NodeExecutor, NodeResponse};
 use crate::state::RunContext;
 
 use super::llm::document_section;
@@ -44,13 +44,13 @@ impl NodeExecutor for MockNodeExecutor {
         spec: &NodeSpec,
         _inputs: &HashMap<String, String>,
         ctx: &RunContext,
-    ) -> Result<String, NodeError> {
+    ) -> Result<NodeResponse, NodeError> {
         let response = self.responses.get(&spec.id).ok_or_else(|| {
             NodeError::ValidationError(format!("no mock response for node `{}`", spec.id))
         })?;
-        Ok(match document_section(spec, ctx) {
+        Ok(NodeResponse::new(match document_section(spec, ctx) {
             Some(section) => format!("{response}\n\n{section}"),
             None => response.clone(),
-        })
+        }))
     }
 }

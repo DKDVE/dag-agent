@@ -72,6 +72,8 @@ pub struct NodeRun {
     pub duration: Option<Duration>,
     /// How many times the node's LLM call was retried in this run.
     pub retries: u32,
+    /// The fallback provider that served the node, if one did.
+    pub served_by: Option<String>,
 }
 
 impl NodeRun {
@@ -85,6 +87,7 @@ impl NodeRun {
             started: None,
             duration: None,
             retries: 0,
+            served_by: None,
         }
     }
 

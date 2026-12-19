@@ -70,7 +70,7 @@ pub enum ConfigError {
         path: Vec<String>,
     },
 
-    /// A `[provider]` setting is out of range.
+    /// A provider setting is out of range.
     #[error("provider `{provider}`: {reason}")]
     InvalidProvider {
         /// Name of the provider; `default` for the `[provider]` section.
@@ -79,9 +79,43 @@ pub enum ConfigError {
         reason: String,
     },
 
-    /// A generated pipeline sets `[provider]`, which only a person may add.
+    /// A generated pipeline sets a provider section, which only a person may
+    /// add.
     #[error(
-        "generated pipelines may not set [provider]; add the [provider] section to the saved file by hand"
+        "generated pipelines may not set {section}; add the {section} section to the saved file by hand"
     )]
-    GeneratedProvider,
+    GeneratedProvider {
+        /// The section, `[provider]` or `[providers.<name>]`.
+        section: &'static str,
+    },
+
+    /// The file has both the `[provider]` shorthand and `[providers.<name>]`
+    /// tables.
+    #[error("use either [provider] or [providers.<name>], not both")]
+    ConflictingProviderSections,
+
+    /// Several providers are defined and `default_provider` is absent.
+    #[error("default_provider is required when several providers are defined ({})", defined.join(", "))]
+    MissingDefaultProvider {
+        /// Names of the defined providers, in name order.
+        defined: Vec<String>,
+    },
+
+    /// A setting names a provider that is not defined.
+    #[error("{setting} names undefined provider `{name}`")]
+    UnknownProvider {
+        /// The setting, e.g. `default_provider` or ``node `a`: providers``.
+        setting: String,
+        /// The name that is not defined.
+        name: String,
+    },
+
+    /// A node's `providers` list or `model_overrides` table is inconsistent.
+    #[error("node `{node}`: {reason}")]
+    InvalidRoute {
+        /// ID of the node.
+        node: String,
+        /// What is wrong.
+        reason: String,
+    },
 }

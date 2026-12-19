@@ -17,6 +17,7 @@
 | Feature | Flag / Command | Description |
 |---|---|---|
 | Run pipeline | `--config p.toml` | Execute a TOML-defined agent DAG |
+| Provider failover | `--strict` | Fall back to the next listed provider; `--strict` exits with 3 if any node did |
 | Deterministic replay | `--replay --cache <file>` | Offline re-run, byte-identical |
 | Dry-run | `--validate` | Show the execution plan, no LLM calls |
 | Diff two runs | `--diff run1.jsonl run2.jsonl` | Unified diff per node; exits with 1 if they differ |
@@ -78,11 +79,39 @@ max_attempts = 3                       # attempts per node, the first included
 backoff_base_ms = 500                  # wait bound before the first retry, doubling after
 backoff_max_ms = 8000                  # largest wait bound
 # attempt_timeout_ms = 20000           # cap per attempt; default: the node's remaining budget
+                                       # divided by the providers not yet tried
 ```
 
 The value of the variable named by `api_key_env` is sent to `base_url` as a bearer token, so only point it at a secret meant for that endpoint. `dag-agent plan` never writes a `[provider]` section; add it to the saved file by hand.
 
-Connection errors, HTTP 429 and 5xx replies are retried with full-jitter backoff; `Retry-After` is honoured on 429 and 503. A 429 whose body says `insufficient_quota`, and any other 4xx, fails the node at once. All attempts and waits share the node's `timeout_ms`: an attempt that gets no reply in time is not retried, and a wait that would run past the budget fails the node straight away. `--verbose` prints one line per retry, and the TUI shows a retry count on the node. None of these settings is part of the cache key, so recorded caches replay whatever the provider.
+Connection errors, HTTP 429 and 5xx replies are retried with full-jitter backoff; `Retry-After` is honoured on 429 and 503. Any 4xx other than 429 fails the node at once. A 429 whose body says `insufficient_quota` ends that provider's turn without a retry, as does a `Retry-After` or backoff that would run past the node's budget: the next provider in the node's list is called straight away, and with none left the node fails. All attempts and waits, on every provider, share the node's `timeout_ms`: an attempt that gets no reply in time is not retried. `--verbose` prints one line per retry, and the TUI shows a retry count on the node. None of these settings is part of the cache key, so recorded caches replay whatever the provider.
+
+#### Several providers and failover
+
+The full form names each provider in a `[providers.<name>]` table, with the same fields as `[provider]`; anything omitted takes the defaults above. A node lists the providers it may use, in order, and fails over to the next when one is down: it hangs past its cap, keeps failing with a connection error, 429 or 5xx after its retries, or ends its turn as above. 401, 403 and other 4xx errors never fail over. A file has either `[provider]`, which is shorthand for one provider named `default`, or `[providers.<name>]` tables, not both.
+
+```toml
+default_provider = "primary"       # required with two or more providers
+
+[providers.primary]
+base_url = "https://primary.example/v1"
+attempt_timeout_ms = 10000         # give up on a hanging primary after 10 s
+
+[providers.backup]
+base_url = "https://backup.example/v1"
+api_key_env = "BACKUP_API_KEY"
+
+[[nodes]]
+id = "writer"
+model = "openai:auto"
+preamble = "…"
+providers = ["primary", "backup"]              # default: the default provider alone
+model_overrides = { backup = "openai:small" }  # optional: another model on a fallback
+```
+
+A node without a `providers` list uses the default provider. `DAG_AGENT_BASE_URL` moves the default provider only. Without `model_overrides`, every provider is sent the node's own `model`; an override may name a fallback, not the node's first provider. Each attempt is capped at the node's remaining budget divided by the providers not yet tried, so with two providers and the default 60 s budget a hanging primary is abandoned at 30 s.
+
+A node served by a fallback prints one line on stderr, e.g. ``warning: node `writer` was served by fallback provider `backup` after `primary` failed (3 attempts failed, last: HTTP 503)``, and the run still exits with 0. With `--strict` the run finishes and records every answer, then exits with 3. The cache stores the response under the key of the node's requested `model`, with the provider and model that served it, so a `--replay` returns it without contacting any provider. Every defined provider's key must be set before a live run.
 
 ### Run It
 
@@ -108,18 +137,20 @@ diff out1.txt out2.txt && echo "byte-identical"
 ```text
 ~ changed: writer
     preamble changed
---- writer (run 1)
-+++ writer (run 2)
+--- writer (run 1, served by `default`)
++++ writer (run 2, served by `default`)
 @@ -1 +1 @@
 -…
 +…
 ~ changed: critic
     input changed because upstream `writer` changed
---- critic (run 1)
+--- critic (run 1, served by `default`)
 …
 ```
 
-Nodes present in only one run are listed as `  removed: <id>` or `+ added: <id>`. A node whose key changed while every recorded part matches is listed as `~ changed (reason unknown): <id>`. The exit code is 1 if anything differs.
+The headers name the provider that served each response, e.g. ``served by `primary` `` and ``served by `backup` `` after a failover, or `served by unknown` for a line recorded before dag-agent recorded it; when neither line records it, the headers are just `writer (run 1)` and `writer (run 2)`.
+
+Nodes present in only one run are listed as `  removed: <id>` or `+ added: <id>`. A node whose key changed while every recorded part matches is listed as `~ changed (reason unknown): <id>`. The exit code is 1 if anything differs; a run that `--strict` fails exits with 3.
 
 Cache files written before per-node hashing have no format version. Their nodes are compared by cache key only and reported as `~ changed: <id>` without a reason, and `--diff` prints a note on stderr naming each such file. A cache file written by a newer dag-agent is refused by `--diff`, `--replay` and the TUI, with an error that says to upgrade.
 
@@ -241,6 +272,9 @@ src/
 ├── engine/          Topological sort and layer-by-layer execution
 ├── nodes/
 │   ├── llm.rs       Calls the LLM endpoint through rig
+│   ├── provider.rs  Providers, API keys and the provider set
+│   ├── retry.rs     Retries and backoff within one provider
+│   ├── failover.rs  Tries a node's providers in order
 │   └── mock.rs      Canned outputs for tests
 ├── replay/          Response cache, stored as JSONL
 ├── state/           RunContext, shared by all nodes of a run
@@ -252,10 +286,13 @@ src/
     └── widgets.rs   DAG, output, diff and status bar drawing
 tests/
 ├── cli.rs           --validate, --diff and --input flags
+├── common/          Mock server and fake transport shared by provider tests
 ├── e2e.rs           Run a pipeline, then replay it from its cache
+├── failover.rs      Named providers, failover, --strict and served_by
 ├── nodes.rs         Node executors
 ├── per_node_hashing.rs  Cache format versions, key components and --diff reasons
 ├── planner.rs       Planner and the plan subcommand
+├── provider_retries.rs  Provider settings, API keys, retries and backoff
 ├── replay.rs        Cache hits and misses
 └── ui.rs            TUI on a headless backend
 ```
@@ -275,7 +312,7 @@ tests/
 | 🔜 | WASM sandbox |
 | 🔜 | Iterative plan refinement |
 | 🔜 | Per-node input hashing |
-| 🔜 | Multi-provider failover |
+| ✅ | Multi-provider failover |
 | 🔜 | `cargo publish` |
 
 ## License

@@ -35,10 +35,48 @@ impl Jitter for FullJitter {
     }
 }
 
-/// Is told about each retry as it is about to happen.
+/// Is told about each retry as it is about to happen, and about each node
+/// that a fallback provider served.
 pub trait RetryObserver: Send + Sync {
     /// Called once per retry, before its wait starts.
     fn on_retry(&self, event: &RetryEvent);
+
+    /// Called once when a node succeeds on a provider other than the first
+    /// of its route. Does nothing unless overridden.
+    fn on_failover(&self, _event: &FailoverEvent) {}
+}
+
+/// A node that a fallback provider served, after the providers before it
+/// failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FailoverEvent {
+    /// ID of the node.
+    pub node_id: String,
+    /// Name of the provider that served the node.
+    pub served_by: String,
+    /// Each provider tried before it, in order, with why its turn ended,
+    /// e.g. `("primary", "3 attempts failed, last: HTTP 503")`.
+    pub failed: Vec<(String, String)>,
+}
+
+impl fmt::Display for FailoverEvent {
+    /// Formats the event as one line, e.g.
+    /// ``warning: node `writer` was served by fallback provider `backup` after `primary` failed (3 attempts failed, last: HTTP 503)``.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "warning: node `{}` was served by fallback provider `{}` after ",
+            self.node_id, self.served_by
+        )?;
+        for (i, (provider, reason)) in self.failed.iter().enumerate() {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "`{provider}` failed ({reason})")?;
+        }
+        Ok(())
+    }
 }
 
 /// A retry that is about to happen.
@@ -88,6 +126,9 @@ enum Failure {
         /// The wait the provider asked for, on 429 and 503 only.
         retry_after: Option<Duration>,
     },
+    /// Ends this provider's turn at once, without a retry; the next
+    /// provider, if any, is called.
+    EndTurn(NodeError),
     /// Fails the node at once.
     Fatal(NodeError),
 }
@@ -103,9 +144,9 @@ fn classify(error: &PromptError, provider: &str) -> Failure {
         _ => return Failure::Fatal(prompt_error(error)),
     };
     match report.http_status {
-        Some(429) if quota_exhausted(&report) => Failure::Fatal(NodeError::ProviderError(format!(
-            "{provider}: 429 {QUOTA_CODE} (quota exhausted)"
-        ))),
+        Some(429) if quota_exhausted(&report) => Failure::EndTurn(NodeError::ProviderError(
+            format!("{provider}: 429 {QUOTA_CODE} (quota exhausted)"),
+        )),
         Some(status @ (429 | 500..=599)) => Failure::Retry {
             status: Some(status),
             reason: format!("HTTP {status}"),
@@ -204,6 +245,41 @@ fn attempts(n: u32) -> String {
     }
 }
 
+/// How one provider's turn ended without a reply.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum TurnEnd {
+    /// The node fails at once; no other provider is called.
+    Fatal(NodeError),
+    /// This provider's turn is over: retries used up, an over-budget
+    /// `Retry-After`, a backoff past the deadline, an exhausted quota, or the
+    /// attempt cap hit.
+    Over {
+        /// The error a single provider reports.
+        error: NodeError,
+        /// Attempts made on this provider.
+        attempts: u32,
+        /// The cap of the last attempt, if the turn ended because that
+        /// attempt hit it.
+        cap: Option<Duration>,
+    },
+    /// The node's time budget ran out before the next attempt could start.
+    Exhausted {
+        /// The error a single provider reports.
+        error: NodeError,
+        /// Attempts made on this provider.
+        attempts: u32,
+    },
+}
+
+impl TurnEnd {
+    /// The error a node with this provider alone reports.
+    pub(crate) fn into_error(self) -> NodeError {
+        match self {
+            Self::Fatal(error) | Self::Over { error, .. } | Self::Exhausted { error, .. } => error,
+        }
+    }
+}
+
 /// Everything [`call_with_retries`] needs besides the attempt itself.
 pub(crate) struct Retries<'a> {
     /// Provider being called.
@@ -226,13 +302,14 @@ pub(crate) struct Retries<'a> {
 /// would run past the node's deadline.
 ///
 /// Connection errors, 429 (other than an exhausted quota) and 5xx are
-/// retried. An attempt that hits its cap is not retried; it ends with
-/// [`NodeError::Timeout`]. A wait that would end at or past the deadline ends
-/// the provider's turn at once with [`NodeError::ProviderError`].
+/// retried. An attempt that hits its cap is not retried; it ends the turn
+/// with [`NodeError::Timeout`]. A wait that would end at or past the
+/// deadline, and an exhausted quota, end the provider's turn at once with
+/// [`NodeError::ProviderError`].
 pub(crate) async fn call_with_retries<T, F, Fut>(
     retries: Retries<'_>,
     mut attempt: F,
-) -> Result<T, NodeError>
+) -> Result<T, TurnEnd>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, PromptError>>,
@@ -253,10 +330,13 @@ where
         let start = Instant::now();
         let remaining = deadline.saturating_duration_since(start);
         if remaining.is_zero() {
-            return Err(NodeError::Timeout(format!(
-                "time budget ran out before attempt {n}; {} made on provider `{name}`",
-                attempts(n - 1)
-            )));
+            return Err(TurnEnd::Exhausted {
+                error: NodeError::Timeout(format!(
+                    "time budget ran out before attempt {n}; {} made on provider `{name}`",
+                    attempts(n - 1)
+                )),
+                attempts: n - 1,
+            });
         }
         // The same `Instant` as the engine's guard when the cap is the whole
         // budget, so this timer always fires first (see `engine::execute`).
@@ -270,15 +350,25 @@ where
             Ok(Err(error)) => error,
             Err(_) => {
                 let cap = attempt_deadline.saturating_duration_since(start);
-                return Err(NodeError::Timeout(format!(
-                    "no reply within {} ms on attempt {n}; {} made on provider `{name}`",
-                    cap.as_millis(),
-                    attempts(n)
-                )));
+                return Err(TurnEnd::Over {
+                    error: NodeError::Timeout(format!(
+                        "no reply within {} ms on attempt {n}; {} made on provider `{name}`",
+                        cap.as_millis(),
+                        attempts(n)
+                    )),
+                    attempts: n,
+                    cap: Some(cap),
+                });
             }
         };
+        let over = |error| TurnEnd::Over {
+            error,
+            attempts: n,
+            cap: None,
+        };
         let (status, reason, retry_after) = match classify(&error, name) {
-            Failure::Fatal(error) => return Err(error),
+            Failure::Fatal(error) => return Err(TurnEnd::Fatal(error)),
+            Failure::EndTurn(error) => return Err(over(error)),
             Failure::Retry {
                 status,
                 reason,
@@ -286,10 +376,10 @@ where
             } => (status, redact(&reason, secret), retry_after),
         };
         if n >= max_attempts {
-            return Err(NodeError::ProviderError(format!(
+            return Err(over(NodeError::ProviderError(format!(
                 "{name}: {} failed, last: {reason}",
                 attempts(n)
-            )));
+            ))));
         }
 
         // Read once: the check and the sleep use the same instant, so the
@@ -315,7 +405,7 @@ where
                     seconds(remaining)
                 ),
             };
-            return Err(NodeError::ProviderError(message));
+            return Err(over(NodeError::ProviderError(message)));
         }
         n += 1;
         if let Some(observer) = observer {
@@ -396,9 +486,10 @@ mod tests {
     #[test]
     fn quota_code_classification() {
         let quota = r#"{"error":{"code":"insufficient_quota","message":"no money"}}"#;
+        // Decision P2: it ends this provider's turn, without a retry.
         assert_eq!(
             classify(&reply(429, &[], quota), "default"),
-            Failure::Fatal(NodeError::ProviderError(
+            Failure::EndTurn(NodeError::ProviderError(
                 "default: 429 insufficient_quota (quota exhausted)".into()
             ))
         );
@@ -417,7 +508,7 @@ mod tests {
     fn retry_after_only_on_429_and_503() {
         let after = |status| match classify(&reply(status, &[("retry-after", "12")], ""), "p") {
             Failure::Retry { retry_after, .. } => retry_after,
-            Failure::Fatal(_) => None,
+            Failure::EndTurn(_) | Failure::Fatal(_) => None,
         };
         assert_eq!(after(429), Some(Duration::from_secs(12)));
         assert_eq!(after(503), Some(Duration::from_secs(12)));
@@ -517,7 +608,8 @@ mod tests {
                 async move { next.map_or(Ok(()), Err) }
             },
         )
-        .await;
+        .await
+        .map_err(TurnEnd::into_error);
         let events = events.0.into_inner().unwrap_or_default();
         (result, calls.load(Ordering::SeqCst), events)
     }

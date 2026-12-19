@@ -5,7 +5,7 @@ use std::process::{Command, Output};
 
 use async_trait::async_trait;
 use dag_agent::config::{ConfigError, Dag, NodeSpec};
-use dag_agent::engine::{NodeError, NodeExecutor};
+use dag_agent::engine::{NodeError, NodeExecutor, NodeResponse};
 use dag_agent::nodes::MockNodeExecutor;
 use dag_agent::planner::Planner;
 use dag_agent::replay::{CachedExecutor, ResponseCache};
@@ -134,7 +134,7 @@ impl NodeExecutor for PlaceholderProneLlm {
         spec: &NodeSpec,
         _inputs: &HashMap<String, String>,
         _ctx: &RunContext,
-    ) -> Result<String, NodeError> {
+    ) -> Result<NodeResponse, NodeError> {
         let prompt = &spec.agent.preamble;
         let instructed = prompt.contains("do NOT insert placeholders or invent content")
             && prompt.contains("as if the document will be provided at runtime via --input")
@@ -148,7 +148,8 @@ impl NodeExecutor for PlaceholderProneLlm {
         Ok(format!(
             "[[nodes]]\nid = \"reader\"\nmodel = \"openai:auto\"\n\
              preamble = \"{preamble}\"\ninputs = []\n"
-        ))
+        )
+        .into())
     }
 }
 

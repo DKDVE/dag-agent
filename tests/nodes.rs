@@ -14,6 +14,8 @@ fn node(model: &str) -> NodeSpec {
             model: model.into(),
             preamble: "p".into(),
             tools: vec![],
+            providers: vec![],
+            model_overrides: Default::default(),
         },
         inputs: vec![],
         budget: NodeBudget::default(),

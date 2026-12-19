@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use dag_agent::config::{AgentSpec, NodeBudget, NodeSpec};
-use dag_agent::engine::{execute, topological_sort, NodeError, NodeExecutor, NodeOutput};
+use dag_agent::engine::{
+    execute, topological_sort, NodeError, NodeExecutor, NodeOutput, NodeResponse,
+};
 use dag_agent::nodes::MockNodeExecutor;
 use dag_agent::replay::{CachedExecutor, ResponseCache};
 use dag_agent::state::RunContext;
@@ -28,7 +30,7 @@ impl NodeExecutor for RecordingExecutor {
         spec: &NodeSpec,
         inputs: &HashMap<String, String>,
         ctx: &RunContext,
-    ) -> Result<String, NodeError> {
+    ) -> Result<NodeResponse, NodeError> {
         let call = (spec.id.clone(), inputs.clone());
         self.calls.lock().await.push(call);
         self.inner.execute(spec, inputs, ctx).await
@@ -42,6 +44,8 @@ fn node(id: &str, inputs: &[&str]) -> NodeSpec {
             model: "openai:auto".into(),
             preamble: "p".into(),
             tools: vec![],
+            providers: vec![],
+            model_overrides: Default::default(),
         },
         inputs: inputs.iter().map(|&input| input.into()).collect(),
         budget: NodeBudget::default(),

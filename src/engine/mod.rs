@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::future::join_all;
+use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
 use crate::config::NodeSpec;
@@ -47,7 +48,8 @@ fn deadline_after(timeout_ms: u64) -> Instant {
 /// Runs a single node. Implementations must be safe to call concurrently.
 #[async_trait]
 pub trait NodeExecutor: Send + Sync {
-    /// Runs `spec` and returns its output.
+    /// Runs `spec` and returns its output, with the provider that served it
+    /// when a live LLM call did.
     ///
     /// `inputs` maps each ID in `spec.inputs` to the output of that node. `ctx`
     /// is the same for every node of a run.
@@ -56,7 +58,74 @@ pub trait NodeExecutor: Send + Sync {
         spec: &NodeSpec,
         inputs: &HashMap<String, String>,
         ctx: &RunContext,
-    ) -> Result<String, NodeError>;
+    ) -> Result<NodeResponse, NodeError>;
+}
+
+/// What a [`NodeExecutor`] returns for a node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct NodeResponse {
+    /// Text returned by the node.
+    pub output: String,
+    /// The provider and model that served a live LLM call; `None` when no
+    /// provider was called, e.g. for a cache hit or a mock.
+    pub served_by: Option<ServedBy>,
+}
+
+impl NodeResponse {
+    /// A response that no provider served.
+    pub fn new(output: impl Into<String>) -> Self {
+        Self {
+            output: output.into(),
+            served_by: None,
+        }
+    }
+
+    /// A response served by the provider and model in `served_by`.
+    pub fn served(output: impl Into<String>, served_by: ServedBy) -> Self {
+        Self {
+            output: output.into(),
+            served_by: Some(served_by),
+        }
+    }
+}
+
+impl From<String> for NodeResponse {
+    fn from(output: String) -> Self {
+        Self::new(output)
+    }
+}
+
+impl From<&str> for NodeResponse {
+    fn from(output: &str) -> Self {
+        Self::new(output)
+    }
+}
+
+/// Which provider and model answered a node's LLM call. Recorded in the
+/// cache for people and `--diff`; never part of a cache key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ServedBy {
+    /// Name of the provider, e.g. `default` or `backup`.
+    pub provider: String,
+    /// The whole model string sent, e.g. `openai:auto`.
+    pub model: String,
+    /// Whether the provider was not the first of the node's route.
+    #[serde(default)]
+    pub fallback: bool,
+}
+
+impl ServedBy {
+    /// Records that `provider` served `model`; `fallback` if it was not the
+    /// first provider of the node's route.
+    pub fn new(provider: impl Into<String>, model: impl Into<String>, fallback: bool) -> Self {
+        Self {
+            provider: provider.into(),
+            model: model.into(),
+            fallback,
+        }
+    }
 }
 
 /// The output of one completed node.
@@ -218,9 +287,9 @@ async fn run_node(
     let deadline = deadline_after(timeout_ms);
     let run = NODE_DEADLINE.scope(deadline, executor.execute(spec, &inputs, ctx));
     match tokio::time::timeout_at(deadline, run).await {
-        Ok(Ok(output)) => Ok(NodeOutput {
+        Ok(Ok(response)) => Ok(NodeOutput {
             node_id: spec.id.clone(),
-            output,
+            output: response.output,
         }),
         Ok(Err(source)) => Err(failed(source)),
         Err(_) => Err(EngineError::Timeout {
@@ -245,6 +314,8 @@ mod tests {
                 model: "openai:auto".into(),
                 preamble: "p".into(),
                 tools: vec![],
+                providers: vec![],
+                model_overrides: Default::default(),
             },
             inputs: inputs.iter().map(|&input| input.into()).collect(),
             budget: NodeBudget::default(),
@@ -283,7 +354,7 @@ mod tests {
             spec: &NodeSpec,
             inputs: &HashMap<String, String>,
             _ctx: &RunContext,
-        ) -> Result<String, NodeError> {
+        ) -> Result<NodeResponse, NodeError> {
             match (spec.id.as_str(), &self.barrier) {
                 ("fail", _) => return Err(NodeError::ProviderError("boom".into())),
                 ("hang", _) => std::future::pending().await,
@@ -299,7 +370,7 @@ mod tests {
             }
             self.finished.lock().await.push(spec.id.clone());
             let args: Vec<&str> = spec.inputs.iter().map(|id| inputs[id].as_str()).collect();
-            Ok(format!("{}({})", spec.id, args.join(",")))
+            Ok(format!("{}({})", spec.id, args.join(",")).into())
         }
     }
 
@@ -469,11 +540,11 @@ mod tests {
             spec: &NodeSpec,
             _inputs: &HashMap<String, String>,
             _ctx: &RunContext,
-        ) -> Result<String, NodeError> {
+        ) -> Result<NodeResponse, NodeError> {
             // Lets the other node of the layer run in between.
             tokio::task::yield_now().await;
             self.seen.lock().await.push(node_deadline());
-            Ok(spec.id.clone())
+            Ok(spec.id.clone().into())
         }
     }
 
