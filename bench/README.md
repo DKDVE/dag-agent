@@ -29,7 +29,7 @@ cargo build --release && python3 bench/compare.py --binary target/release/dag-ag
 ```
 
 It prints a Markdown table to stdout. Options: `--runs N` (measured runs per
-case, default and minimum 20) and `--json-out FILE` (raw numbers and every
+case, default 50, minimum 20) and `--json-out FILE` (raw numbers and every
 sample). To compare two JSON results, as CI does:
 
 ```bash

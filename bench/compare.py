@@ -49,6 +49,8 @@ GNU_TIME = "/usr/bin/time"
 
 WARMUP_RUNS = 3
 MIN_RUNS = 20
+# 50 rather than 20: with 20, one CI run missed AC4 (Decision 00.12).
+DEFAULT_RUNS = 50
 STABILITY_LIMIT = 0.10
 CONTROL_RSS_LIMIT = 2 * 1024 * 1024
 IMPLEMENTATIONS = ("dag-agent", "minimal", "idiomatic")
@@ -473,7 +475,8 @@ def main(argv: list) -> int:
 
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--binary", required=True, help="release build of dag-agent")
-    parser.add_argument("--runs", type=int, default=MIN_RUNS, help="measured runs (at least 20)")
+    parser.add_argument("--runs", type=int, default=DEFAULT_RUNS,
+                        help=f"measured runs (default {DEFAULT_RUNS}, at least {MIN_RUNS})")
     parser.add_argument("--json-out", help="also write the raw numbers as JSON")
     args = parser.parse_args(argv)
     if args.runs < MIN_RUNS:
