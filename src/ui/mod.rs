@@ -282,6 +282,9 @@ impl App {
     }
 
     fn start_run(&mut self, replay: bool) {
+        // A replay refuses newer cache lines through its lookups; a live run
+        // only appends, so it checks the file before the first node starts.
+        let check = (!replay).then(|| self.cache.clone());
         let cache = self.cache.clone();
         let executor = if replay {
             runner::replay_executor(cache)
@@ -295,6 +298,7 @@ impl App {
             self.dag.nodes.clone(),
             executor,
             Arc::clone(&self.context),
+            check,
         ));
     }
 

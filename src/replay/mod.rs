@@ -73,6 +73,21 @@ pub struct KeyComponents {
     pub max_tokens: u32,
 }
 
+/// A cache key together with the parts recorded next to it, as built by
+/// [`ResponseCache::key_for`] and stored by [`ResponseCache::put`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CacheKey {
+    /// The key lookups match on, as returned by [`ResponseCache::key`].
+    pub key: String,
+    /// ID of the node.
+    pub node_id: String,
+    /// The parts of the key other than the node ID.
+    pub components: KeyComponents,
+    /// For each input node ID, the hex-encoded SHA-256 of its response.
+    pub upstream: BTreeMap<String, String>,
+}
+
 /// Only the version of a line, so it can be read when nothing else can.
 #[derive(Deserialize)]
 struct VersionProbe {
@@ -174,9 +189,54 @@ impl ResponseCache {
             .chain_update(max_tokens.to_string());
         if let Some(document) = document {
             hasher.update("|");
-            hasher.update(hex(&Sha256::digest(document)));
+            hasher.update(sha256_hex(document));
         }
         hex(&hasher.finalize())
+    }
+
+    /// Returns the cache key of a node given its inputs and the run context,
+    /// with the parts recorded next to it in the cache file.
+    ///
+    /// The key is [`key`](Self::key) of the node ID, its formatted inputs, its
+    /// model, preamble and `max_tokens`, and the run's document. Every
+    /// executor that reads or writes the cache builds its keys here.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NodeError::ValidationError`] if one of the node's inputs is
+    /// missing from `inputs`.
+    pub fn key_for(
+        spec: &NodeSpec,
+        inputs: &HashMap<String, String>,
+        ctx: &RunContext,
+    ) -> Result<CacheKey, NodeError> {
+        let input = format_inputs(spec, inputs)?;
+        let document = ctx.document.as_deref();
+        let key = Self::key(
+            &spec.id,
+            &input,
+            &spec.agent.model,
+            &spec.agent.preamble,
+            spec.budget.max_tokens,
+            document,
+        );
+        let upstream = spec
+            .inputs
+            .iter()
+            .filter_map(|id| Some((id.to_owned(), sha256_hex(inputs.get(id)?))))
+            .collect();
+        Ok(CacheKey {
+            key,
+            node_id: spec.id.to_owned(),
+            components: KeyComponents {
+                input_hash: sha256_hex(&input),
+                preamble_hash: sha256_hex(&spec.agent.preamble),
+                document_hash: document.map(sha256_hex),
+                model: spec.agent.model.to_owned(),
+                max_tokens: spec.budget.max_tokens,
+            },
+            upstream,
+        })
     }
 
     /// Returns the latest response stored under `key`, or `None` on a miss.
@@ -244,25 +304,32 @@ impl ResponseCache {
         }
     }
 
-    /// Stores `response` under `key` by appending one line to the file.
+    /// Stores `response` under `key` by appending one line to the file, in
+    /// format version [`FORMAT_VERSION`].
     ///
-    /// `node_id` is recorded in the line for readers of the file; lookups only
-    /// use `key`.
+    /// The node ID, the key's parts and the upstream hashes are recorded in the
+    /// line for readers of the file; lookups only use the key itself.
     ///
     /// # Errors
     ///
     /// Returns [`ReplayError::IoError`] if the file or its parent directories
     /// cannot be written, or [`ReplayError::JsonError`] if the entry cannot be
     /// serialized.
-    pub async fn put(&self, key: &str, node_id: &str, response: &str) -> Result<(), ReplayError> {
+    pub async fn put(&self, key: CacheKey, response: &str) -> Result<(), ReplayError> {
+        let CacheKey {
+            key,
+            node_id,
+            components,
+            upstream,
+        } = key;
         let mut line = serde_json::to_vec(&CacheEntry {
-            version: 0,
-            key: key.to_owned(),
-            node_id: node_id.to_owned(),
+            version: FORMAT_VERSION,
+            key,
+            node_id,
             response: response.to_owned(),
             ts: Utc::now().to_rfc3339(),
-            components: None,
-            upstream: None,
+            components: Some(components),
+            upstream: Some(upstream),
         })?;
         line.push(b'\n');
 
@@ -284,6 +351,11 @@ impl ResponseCache {
         .map_err(std::io::Error::from)??;
         Ok(())
     }
+}
+
+/// Returns the SHA-256 of `text` in lowercase hexadecimal.
+fn sha256_hex(text: &str) -> String {
+    hex(&Sha256::digest(text))
 }
 
 /// Returns `bytes` in lowercase hexadecimal.
@@ -321,26 +393,116 @@ impl NodeExecutor for CachedExecutor {
         inputs: &HashMap<String, String>,
         ctx: &RunContext,
     ) -> Result<String, NodeError> {
-        let key = ResponseCache::key(
-            &spec.id,
-            &format_inputs(spec, inputs)?,
-            &spec.agent.model,
-            &spec.agent.preamble,
-            spec.budget.max_tokens,
-            ctx.document.as_deref(),
-        );
-        if let Some(cached) = self.cache.get(&key).await? {
+        let key = ResponseCache::key_for(spec, inputs, ctx)?;
+        if let Some(cached) = self.cache.get(&key.key).await? {
             return Ok(cached);
         }
         let response = self.inner.execute(spec, inputs, ctx).await?;
-        self.cache.put(&key, &spec.id, &response).await?;
+        self.cache.put(key, &response).await?;
         Ok(response)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
+    use crate::config::{AgentSpec, NodeBudget};
+
+    /// Returns a key whose recorded parts are placeholders.
+    fn test_key(key: &str) -> CacheKey {
+        CacheKey {
+            key: key.to_owned(),
+            node_id: "node".to_owned(),
+            components: KeyComponents {
+                input_hash: "i".to_owned(),
+                preamble_hash: "p".to_owned(),
+                document_hash: None,
+                model: "m".to_owned(),
+                max_tokens: 1,
+            },
+            upstream: BTreeMap::new(),
+        }
+    }
+
+    fn sha256(text: &str) -> String {
+        sha256_hex(text)
+    }
+
+    proptest! {
+        #[test]
+        fn key_for_matches_key(
+            id in "[a-z]{1,8}",
+            upstream in proptest::collection::btree_map("[a-z]{1,6}", any::<String>(), 0..=3),
+            model in any::<String>(),
+            preamble in any::<String>(),
+            max_tokens in any::<u32>(),
+            document in proptest::option::of(any::<String>()),
+        ) {
+            let spec = NodeSpec {
+                id: id.clone(),
+                agent: AgentSpec { model: model.clone(), preamble: preamble.clone(), tools: vec![] },
+                inputs: upstream.keys().cloned().collect(),
+                budget: NodeBudget { max_tokens, ..NodeBudget::default() },
+            };
+            let inputs: HashMap<String, String> = upstream.clone().into_iter().collect();
+            let ctx = RunContext { document: document.clone() };
+
+            let built = ResponseCache::key_for(&spec, &inputs, &ctx)
+                .map_err(|error| TestCaseError::fail(error.to_string()))?;
+            let input = format_inputs(&spec, &inputs)
+                .map_err(|error| TestCaseError::fail(error.to_string()))?;
+            let key = ResponseCache::key(&id, &input, &model, &preamble, max_tokens, document.as_deref());
+            prop_assert_eq!(&built.key, &key);
+            prop_assert_eq!(&built.node_id, &id);
+            prop_assert_eq!(&built.components.input_hash, &sha256(&input));
+            prop_assert_eq!(&built.components.preamble_hash, &sha256(&preamble));
+            prop_assert_eq!(&built.components.document_hash, &document.as_deref().map(sha256));
+            prop_assert_eq!(&built.components.model, &model);
+            prop_assert_eq!(built.components.max_tokens, max_tokens);
+            let expected: BTreeMap<String, String> = upstream
+                .iter()
+                .map(|(id, text)| (id.clone(), sha256(text)))
+                .collect();
+            prop_assert_eq!(&built.upstream, &expected);
+        }
+    }
+
+    #[test]
+    fn key_for_reports_missing_input() {
+        let spec = NodeSpec {
+            id: "writer".into(),
+            agent: AgentSpec {
+                model: "m".into(),
+                preamble: "p".into(),
+                tools: vec![],
+            },
+            inputs: vec!["researcher".into()],
+            budget: NodeBudget::default(),
+        };
+        let result = ResponseCache::key_for(&spec, &HashMap::new(), &RunContext::default());
+        assert!(
+            matches!(result, Err(NodeError::ValidationError(_))),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn put_writes_version_and_components() -> Result<(), ReplayError> {
+        let (_dir, cache) = temp_cache()?;
+        let key = test_key("key");
+        let components = key.components.clone();
+        cache.put(key, "response").await?;
+        let contents = std::fs::read(&cache.path)?;
+        let line = contents.strip_suffix(b"\n").unwrap_or(&contents);
+        let entry = CacheEntry::from_json_line(line).map_err(std::io::Error::other)?;
+        assert_eq!(entry.version, FORMAT_VERSION);
+        assert_eq!(entry.node_id, "node");
+        assert_eq!(entry.components, Some(components));
+        assert_eq!(entry.upstream, Some(BTreeMap::new()));
+        Ok(())
+    }
 
     /// Returns a cache in a new temp dir, which is deleted when dropped.
     fn temp_cache() -> Result<(tempfile::TempDir, ResponseCache), ReplayError> {
@@ -400,7 +562,7 @@ mod tests {
     async fn put_then_get_returns_response() -> Result<(), ReplayError> {
         let (_dir, cache) = temp_cache()?;
         let response = "line one\nline \"two\" — ü";
-        cache.put("key", "node", response).await?;
+        cache.put(test_key("key"), response).await?;
         assert_eq!(cache.get("key").await?.as_deref(), Some(response));
         assert_eq!(cache.get("other").await?, None);
         Ok(())
@@ -409,8 +571,8 @@ mod tests {
     #[tokio::test]
     async fn latest_put_wins() -> Result<(), ReplayError> {
         let (_dir, cache) = temp_cache()?;
-        cache.put("key", "node", "old").await?;
-        cache.put("key", "node", "new").await?;
+        cache.put(test_key("key"), "old").await?;
+        cache.put(test_key("key"), "new").await?;
         assert_eq!(cache.get("key").await?.as_deref(), Some("new"));
         Ok(())
     }
@@ -418,7 +580,7 @@ mod tests {
     #[tokio::test]
     async fn malformed_lines_are_skipped() -> Result<(), ReplayError> {
         let (_dir, cache) = temp_cache()?;
-        cache.put("key", "node", "response").await?;
+        cache.put(test_key("key"), "response").await?;
         let mut contents = std::fs::read(&cache.path)?;
         contents.extend(b"{\"key\":\"key\",\"resp\xff");
         std::fs::write(&cache.path, contents)?;
@@ -431,7 +593,7 @@ mod tests {
         let (_dir, cache) = temp_cache()?;
         let keys: Vec<String> = (0..50).map(|i| i.to_string()).collect();
         let response = "x".repeat(10_000);
-        let puts = keys.iter().map(|key| cache.put(key, "node", &response));
+        let puts = keys.iter().map(|key| cache.put(test_key(key), &response));
         futures::future::try_join_all(puts).await?;
         for key in &keys {
             assert_eq!(cache.get(key).await?.as_ref(), Some(&response));
@@ -586,7 +748,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         // The path is a directory, so it cannot be opened for writing.
         let cache = ResponseCache::new(dir.path().to_path_buf());
-        let result = cache.put("key", "node", "response").await;
+        let result = cache.put(test_key("key"), "response").await;
         assert!(matches!(result, Err(ReplayError::IoError(_))), "{result:?}");
         Ok(())
     }

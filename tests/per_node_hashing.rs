@@ -1,0 +1,357 @@
+//! Tests of item 01: the key components recorded in each cache line, the
+//! refusal of newer cache formats, and `--diff` by node ID.
+
+use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use dag_agent::config::{Dag, NodeBudget, NodeSpec};
+use dag_agent::engine::{self, NodeError, NodeExecutor};
+use dag_agent::nodes::MockNodeExecutor;
+use dag_agent::replay::{CachedExecutor, ResponseCache};
+use dag_agent::state::RunContext;
+use dag_agent::ui::{step, App, Mode};
+use ratatui::backend::TestBackend;
+use ratatui::Terminal;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+const PIPELINE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/pipeline.toml");
+const BASELINE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/ci/baseline.jsonl");
+const EXPECTED: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/ci/expected.txt");
+
+/// The prompt a node without inputs is given, as `format_inputs` builds it.
+const NO_INPUTS_PROMPT: &str = "Complete the task described in your instructions.";
+
+/// A line written by a future dag-agent.
+const NEWER_LINE: &str =
+    r#"{"version":2,"key":"future","node_id":"researcher","response":"r","ts":"t"}"#;
+
+/// Responses for `pipeline.toml`.
+const RESPONSES: [(&str, &str); 3] = [
+    ("researcher", "notes"),
+    ("writer", "draft"),
+    ("critic", "critique"),
+];
+
+fn sha256(text: &str) -> String {
+    Sha256::digest(text)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Runs the binary without an API key, so a live LLM call could not succeed.
+fn run<S: AsRef<OsStr>>(args: &[S]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_dag-agent"))
+        .args(args)
+        .env_remove("FREELLMAPI_API_KEY")
+        .output()
+        .unwrap()
+}
+
+fn stdout(output: &Output) -> &str {
+    std::str::from_utf8(&output.stdout).unwrap()
+}
+
+fn stderr(output: &Output) -> &str {
+    std::str::from_utf8(&output.stderr).unwrap()
+}
+
+/// Runs the pipeline in `toml` through [`CachedExecutor`] over a mock that
+/// returns `responses`, recording into the new cache file `dir/<name>.jsonl`.
+async fn record(
+    dir: &Path,
+    name: &str,
+    toml: &str,
+    responses: &[(&str, &str)],
+    document: Option<&str>,
+) -> PathBuf {
+    let config = dir.join(format!("{name}.toml"));
+    std::fs::write(&config, toml).unwrap();
+    let dag = Dag::from_toml(&config).unwrap();
+    let layers = engine::topological_sort(&dag.nodes).unwrap();
+    let cache = dir.join(format!("{name}.jsonl"));
+    assert!(!cache.exists(), "{}", cache.display());
+    let executor = CachedExecutor::new(
+        Box::new(MockNodeExecutor::new(responses.iter().copied())),
+        ResponseCache::new(cache.clone()),
+    );
+    let ctx = RunContext {
+        document: document.map(str::to_owned),
+    };
+    engine::execute(&layers, &executor, &ctx).await.unwrap();
+    cache
+}
+
+fn pipeline_toml() -> String {
+    std::fs::read_to_string(PIPELINE).unwrap()
+}
+
+/// Parses every line of a cache file.
+fn lines(path: &Path) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+/// Returns the line of `node_id`.
+fn line_of<'a>(lines: &'a [Value], node_id: &str) -> &'a Value {
+    lines
+        .iter()
+        .find(|line| line["node_id"] == node_id)
+        .unwrap_or_else(|| panic!("no line for `{node_id}`"))
+}
+
+/// Asserts that `text` names the refused line the way AC9 requires.
+fn assert_names_newer_line(text: &str, path: &Path, line: usize) {
+    for fact in [
+        path.display().to_string(),
+        format!("line {line}"),
+        "version 2".to_owned(),
+        "up to 1".to_owned(),
+        "upgrade dag-agent".to_owned(),
+    ] {
+        assert!(text.contains(&fact), "`{fact}` not in:\n{text}");
+    }
+}
+
+/// Counts calls, then returns the mock's response.
+struct CountingExecutor {
+    inner: MockNodeExecutor,
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl NodeExecutor for CountingExecutor {
+    async fn execute(
+        &self,
+        spec: &NodeSpec,
+        inputs: &HashMap<String, String>,
+        ctx: &RunContext,
+    ) -> Result<String, NodeError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.execute(spec, inputs, ctx).await
+    }
+}
+
+/// The terminal UI for `pipeline.toml` on a headless backend, wide enough
+/// that no message is wrapped.
+struct Ui {
+    app: App,
+    terminal: Terminal<TestBackend>,
+    calls: Arc<AtomicUsize>,
+}
+
+impl Ui {
+    fn new(cache: PathBuf) -> Self {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let executor = CountingExecutor {
+            inner: MockNodeExecutor::new(RESPONSES),
+            calls: Arc::clone(&calls),
+        };
+        Self {
+            app: App::new(
+                Dag::from_toml(PIPELINE).unwrap(),
+                PIPELINE.into(),
+                ResponseCache::new(cache),
+                Arc::new(executor),
+                RunContext::default(),
+            ),
+            terminal: Terminal::new(TestBackend::new(400, 30)).unwrap(),
+            calls,
+        }
+    }
+
+    fn press(&mut self, key: char) {
+        let key = KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE);
+        step(&mut self.terminal, &mut self.app, Some(&Event::Key(key))).unwrap();
+    }
+
+    fn screen(&self) -> String {
+        self.terminal.backend().to_string()
+    }
+
+    /// Redraws until the run in progress has ended.
+    async fn finish(&mut self) {
+        let finished = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                step(&mut self.terminal, &mut self.app, None).unwrap();
+                if self.app.mode() != Mode::Running {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(finished.is_ok(), "run did not finish:\n{}", self.screen());
+        step(&mut self.terminal, &mut self.app, None).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn new_lines_carry_version_and_components() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = record(
+        dir.path(),
+        "run",
+        &pipeline_toml(),
+        &RESPONSES,
+        Some("paper"),
+    )
+    .await;
+    let dag = Dag::from_toml(PIPELINE).unwrap();
+    let lines = lines(&cache);
+    assert_eq!(lines.len(), 3);
+
+    let researcher_response = line_of(&lines, "researcher")["response"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let writer_response = line_of(&lines, "writer")["response"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let expected_input = |id: &str| match id {
+        "researcher" => NO_INPUTS_PROMPT.to_owned(),
+        "writer" => format!("## researcher\n\n{researcher_response}"),
+        _ => format!("## writer\n\n{writer_response}"),
+    };
+    for spec in &dag.nodes {
+        let line = line_of(&lines, &spec.id);
+        assert_eq!(line["version"], 1, "{line}");
+
+        let components = line["components"].as_object().unwrap();
+        let mut names: Vec<&str> = components.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        // Exactly five components, and none for the node ID.
+        assert_eq!(
+            names,
+            [
+                "document_hash",
+                "input_hash",
+                "max_tokens",
+                "model",
+                "preamble_hash"
+            ]
+        );
+        assert_eq!(components["input_hash"], sha256(&expected_input(&spec.id)));
+        assert_eq!(components["preamble_hash"], sha256(&spec.agent.preamble));
+        assert_eq!(components["document_hash"], sha256("paper"));
+        assert_eq!(components["model"], "openai:auto");
+        assert!(components["max_tokens"].is_u64(), "{line}");
+        assert_eq!(components["max_tokens"], NodeBudget::default().max_tokens);
+
+        let upstream = line["upstream"].as_object().unwrap();
+        let expected: Vec<(String, String)> = spec
+            .inputs
+            .iter()
+            .map(|id| {
+                let response = line_of(&lines, id)["response"].as_str().unwrap();
+                (id.clone(), sha256(response))
+            })
+            .collect();
+        let actual: Vec<(String, String)> = upstream
+            .iter()
+            .map(|(id, hash)| (id.clone(), hash.as_str().unwrap().to_owned()))
+            .collect();
+        assert_eq!(actual, expected, "{line}");
+    }
+}
+
+#[test]
+fn old_format_lines_still_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("baseline.jsonl");
+    std::fs::copy(BASELINE, &cache).unwrap();
+    let output = run(&[
+        OsStr::new("--config"),
+        OsStr::new(PIPELINE),
+        OsStr::new("--replay"),
+        OsStr::new("--cache"),
+        cache.as_os_str(),
+    ]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output), std::fs::read_to_string(EXPECTED).unwrap());
+}
+
+#[tokio::test]
+async fn cli_and_tui_write_same_components() {
+    let dir = tempfile::tempdir().unwrap();
+    let cli = record(dir.path(), "cli", &pipeline_toml(), &RESPONSES, None).await;
+
+    let tui = dir.path().join("tui.jsonl");
+    let mut ui = Ui::new(tui.clone());
+    ui.press('r');
+    ui.finish().await;
+    assert!(ui.screen().contains("DONE (live)"), "{}", ui.screen());
+
+    let (cli, tui) = (lines(&cli), lines(&tui));
+    assert_eq!(tui.len(), 3);
+    for id in ["researcher", "writer", "critic"] {
+        let (cli, tui) = (line_of(&cli, id), line_of(&tui, id));
+        for field in ["version", "key", "components", "upstream"] {
+            assert_eq!(cli[field], tui[field], "`{field}` of `{id}`");
+        }
+    }
+}
+
+#[test]
+fn newer_version_is_refused_by_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("run.jsonl");
+    // The newer line comes first, before every matching entry.
+    let baseline = std::fs::read_to_string(BASELINE).unwrap();
+    std::fs::write(&cache, format!("{NEWER_LINE}\n{baseline}")).unwrap();
+    let output = run(&[
+        OsStr::new("--config"),
+        OsStr::new(PIPELINE),
+        OsStr::new("--replay"),
+        OsStr::new("--cache"),
+        cache.as_os_str(),
+    ]);
+    assert_ne!(output.status.code(), Some(0));
+    assert_eq!(stdout(&output), "");
+    let stderr = stderr(&output);
+    assert_names_newer_line(stderr, &cache, 1);
+    assert!(!stderr.contains("FREELLMAPI_API_KEY"), "{stderr}");
+}
+
+#[tokio::test]
+async fn newer_version_is_refused_by_tui_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("run.jsonl");
+    let baseline = std::fs::read_to_string(BASELINE).unwrap();
+    std::fs::write(&cache, format!("{NEWER_LINE}\n{baseline}")).unwrap();
+    let mut ui = Ui::new(cache.clone());
+    ui.press('R');
+    ui.finish().await;
+    let screen = ui.screen();
+    assert!(screen.contains("Run failed"), "{screen}");
+    assert_names_newer_line(&screen, &cache, 1);
+    assert_eq!(ui.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn newer_version_blocks_tui_live_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("run.jsonl");
+    let contents = format!("{NEWER_LINE}\n");
+    std::fs::write(&cache, &contents).unwrap();
+    let mut ui = Ui::new(cache.clone());
+    ui.press('r');
+    ui.finish().await;
+    let screen = ui.screen();
+    assert!(screen.contains("Run failed"), "{screen}");
+    assert_names_newer_line(&screen, &cache, 1);
+    assert_eq!(ui.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(std::fs::read_to_string(&cache).unwrap(), contents);
+}
