@@ -347,7 +347,16 @@ Built on `feat/03-multi-provider-failover`. Every AC above is checked by the tes
 - **`ProviderSet` representation.** It stores `Vec<Provider>` in name order and the index of the default provider, not `BTreeMap<String, Provider>` with a default name. This way `default_provider()` needs no fallible lookup. `get` is a linear scan over a handful of providers.
 - **`TurnEnd::Over` has a `cap: Option<Duration>` field.** It records "ended by its cap" explicitly instead of `matches!(error, NodeError::Timeout(_))`.
 - **`impl From<&str> for NodeResponse`.** Additive, next to `From<String>`; add it to the item 06 API list.
-- **Failover event timing (from the rust-reviewer).** `call_with_failover` returns the `FailoverEvent` in its result, and `RigNodeExecutor` reports it through `RetryObserver::on_failover` only after the reply passes the `max_tokens` check. So a fallback reply that is cut off prints no warning. No test covers that case, because the mock server always answers with `finish_reason: "stop"`.
+- **Failover event timing (from the rust-reviewer).** `call_with_failover` returns the `FailoverEvent` in its result, and `RigNodeExecutor` reports it through `RetryObserver::on_failover` only after the reply passes the `max_tokens` check. What dag-agent does today with a fallback reply cut off at `max_tokens` (HTTP 200, `choices[0].finish_reason = "length"`): the reply is **not accepted**. The node fails with `NodeError::BudgetExhausted("reply was cut off at 4096 tokens")`, no further provider is tried, the run exits non-zero, and no failover warning is printed (`tests/failover.rs::cut_off_fallback_reply_fails_without_warning`).
 - **Setup errors on a fallback.** An error that already names the provider (a bad base URL) is not prefixed with the provider's name again.
 - **The TUI** shows only `Served by: <provider> (fallback)` in the output panel. Its retry observer does not handle `on_failover`.
 - **README roadmap.** The "Multi-provider failover" row is marked ✅, as the plan's file list says. Set it back if the row should wait for `Done`.
+
+### Decisions on the build (2026-12-19)
+
+Recorded from the person's answers.
+
+- **B1 Binary size:** the growth of 100.1 KiB in the stripped release binary (13,819,304 → 13,921,776 bytes) is accepted, since no dependency was added. From now on a plan does not estimate binary size; it measures the size before and after during the build and records both figures.
+- **B2 Departures from the plan:** accepted: `ProviderSet` as a list with a default index, `TurnEnd::Over { cap }`, and `impl From<&str> for NodeResponse`, which is added to item 06's public API list.
+- **B3 Cut-off fallback reply:** covered by `tests/failover.rs::cut_off_fallback_reply_fails_without_warning`; the behaviour is in the Build notes.
+- **B4 README roadmap:** the "Multi-provider failover" row stays ✅.

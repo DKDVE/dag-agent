@@ -1014,3 +1014,58 @@ fn diff_names_serving_provider() {
         "{stdout}"
     );
 }
+
+// Build notes — a fallback reply cut off at `max_tokens`
+
+/// A 200 reply whose `choices[0].finish_reason` is `length`: the model hit
+/// `max_tokens` and the text is cut off.
+fn cut_off() -> Reply {
+    let body = serde_json::json!({
+        "id": "chatcmpl-test",
+        "object": "chat.completion",
+        "created": 0,
+        "model": "auto",
+        "choices": [{
+            "index": 0,
+            "message": { "role": "assistant", "content": "partial ans" },
+            "finish_reason": "length"
+        }],
+        "usage": { "prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2 }
+    });
+    Reply::Status(200, vec![], body.to_string())
+}
+
+/// What dag-agent does today with a fallback reply that is cut off: the node
+/// fails with `BudgetExhausted` (the reply is not accepted, and no further
+/// provider is tried), so no failover warning is reported.
+#[tokio::test]
+async fn cut_off_fallback_reply_fails_without_warning() {
+    let a = MockServer::start(vec![Reply::status(503)]).await;
+    let b = MockServer::start(vec![cut_off()]).await;
+    let recorder = Arc::new(Recorder::default());
+    let result = exec(
+        &real(&a, &b, "", &recorder),
+        &routed(&["primary", "backup"], &[], 60_000),
+    )
+    .await;
+    assert_eq!(
+        result,
+        Err(NodeError::BudgetExhausted(
+            "reply was cut off at 4096 tokens".into()
+        ))
+    );
+    assert_eq!((a.count(), b.count()), (3, 1));
+    assert!(recorder.failovers.lock().unwrap().is_empty());
+
+    // The binary: the run fails and prints no failover warning.
+    let a = MockServer::start(vec![Reply::status(503)]).await;
+    let b = MockServer::start(vec![cut_off()]).await;
+    let (output, _dir) = run_live(&two_providers(&a, &b), &[], &[]).await;
+    assert_ne!(output.status.code(), Some(0));
+    assert!(warnings(&output).is_empty(), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("reply was cut off at 4096 tokens"),
+        "{}",
+        stderr(&output)
+    );
+}
