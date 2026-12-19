@@ -1,0 +1,5 @@
+# Direct dependencies of dag_idiomatic.py. requirements.txt pins the full tree:
+#   pip-compile --generate-hashes --strip-extras --output-file=requirements.txt requirements.in
+# run with Python 3.13 from bench/python/idiomatic/ (pip-tools in a throwaway venv).
+openai
+langgraph
