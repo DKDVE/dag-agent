@@ -1,0 +1,404 @@
+//! The provider a run sends its LLM calls to: endpoint, API key and retry
+//! settings, resolved from the pipeline's `[provider]` section and the
+//! environment.
+
+use std::env::VarError;
+use std::fmt;
+use std::time::Duration;
+
+use crate::config::ProviderSpec;
+use crate::engine::NodeError;
+
+/// Environment variable holding the API key unless `api_key_env` names another.
+pub const API_KEY_VAR: &str = "DAG_AGENT_API_KEY";
+
+/// Former name of [`API_KEY_VAR`], still read when the TOML does not set
+/// `api_key_env` and [`API_KEY_VAR`] is unset or blank.
+pub const LEGACY_API_KEY_VAR: &str = "FREELLMAPI_API_KEY";
+
+/// Environment variable that overrides the endpoint set in the TOML.
+pub const BASE_URL_VAR: &str = "DAG_AGENT_BASE_URL";
+
+/// Endpoint used when neither [`BASE_URL_VAR`] nor `base_url` is set.
+pub const DEFAULT_BASE_URL: &str = "http://localhost:3001/v1";
+
+/// A lookup of one environment variable, as [`std::env::var`] does it.
+pub type EnvLookup<'a> = &'a dyn Fn(&str) -> Result<String, VarError>;
+
+/// Where the API key comes from.
+#[derive(Clone)]
+enum KeySource {
+    /// Given in code with [`Provider::with_api_key`].
+    InCode(String),
+    /// Read from the environment variable `name` when a node runs.
+    Var {
+        name: String,
+        /// Whether [`LEGACY_API_KEY_VAR`] may stand in for `name`.
+        legacy_fallback: bool,
+    },
+}
+
+/// Where a provider's API key would be read from, without the key itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum KeyLookup {
+    /// The key was given in code.
+    InCode,
+    /// The key is in the environment variable `name`.
+    Var {
+        /// Name of the variable.
+        name: String,
+    },
+    /// The configured variable is unset or blank, and the key is taken from
+    /// the deprecated [`LEGACY_API_KEY_VAR`].
+    Legacy,
+    /// No key is available.
+    Missing {
+        /// Name of the variable that should hold the key.
+        name: String,
+        /// What is wrong with it: "is not set", "is empty" or "is not valid
+        /// Unicode".
+        problem: &'static str,
+    },
+}
+
+/// A resolved LLM provider: where requests go, which key they carry, and how
+/// failed requests are retried.
+///
+/// None of these settings is part of a response's cache key, so recorded
+/// caches replay whichever provider is configured.
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct Provider {
+    name: String,
+    base_url: String,
+    key: KeySource,
+    max_attempts: u32,
+    backoff_base: Duration,
+    backoff_max: Duration,
+    attempt_timeout: Option<Duration>,
+}
+
+impl Provider {
+    /// Resolves the provider from the `[provider]` section, if any, looking
+    /// environment variables up with `env`.
+    ///
+    /// The base URL is `env(BASE_URL_VAR)` if it is set and not blank, else
+    /// `spec.base_url`, else [`DEFAULT_BASE_URL`]. Absent settings take their
+    /// defaults. The API key is not read here but each time a node runs.
+    pub fn from_config(spec: Option<&ProviderSpec>, env: EnvLookup<'_>) -> Self {
+        let default = ProviderSpec::default();
+        let spec = spec.unwrap_or(&default);
+        let base_url = env(BASE_URL_VAR)
+            .ok()
+            .filter(|url| !url.trim().is_empty())
+            .or_else(|| spec.base_url.clone())
+            .unwrap_or_else(|| DEFAULT_BASE_URL.to_owned());
+        let key = match &spec.api_key_env {
+            Some(name) => KeySource::Var {
+                name: name.clone(),
+                legacy_fallback: false,
+            },
+            None => KeySource::Var {
+                name: API_KEY_VAR.to_owned(),
+                legacy_fallback: true,
+            },
+        };
+        let millis = Duration::from_millis;
+        Self {
+            name: ProviderSpec::DEFAULT_NAME.to_owned(),
+            base_url,
+            key,
+            max_attempts: spec
+                .max_attempts
+                .unwrap_or(ProviderSpec::DEFAULT_MAX_ATTEMPTS)
+                .max(1),
+            backoff_base: millis(
+                spec.backoff_base_ms
+                    .unwrap_or(ProviderSpec::DEFAULT_BACKOFF_BASE_MS),
+            ),
+            backoff_max: millis(
+                spec.backoff_max_ms
+                    .unwrap_or(ProviderSpec::DEFAULT_BACKOFF_MAX_MS),
+            ),
+            attempt_timeout: spec.attempt_timeout_ms.map(millis),
+        }
+    }
+
+    /// Same as [`from_config`](Self::from_config), reading the process
+    /// environment.
+    pub fn from_env(spec: Option<&ProviderSpec>) -> Self {
+        Self::from_config(spec, &|name| std::env::var(name))
+    }
+
+    /// Uses `key` as the API key instead of reading an environment variable.
+    pub fn with_api_key(mut self, key: impl Into<String>) -> Self {
+        self.key = KeySource::InCode(key.into());
+        self
+    }
+
+    /// Name of the provider, used in error messages: `default` for the
+    /// `[provider]` section.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Base URL of the OpenAI-compatible endpoint.
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// Attempts per node, the first included; at least 1.
+    pub fn max_attempts(&self) -> u32 {
+        self.max_attempts
+    }
+
+    /// Backoff bound before the first retry.
+    pub fn backoff_base(&self) -> Duration {
+        self.backoff_base
+    }
+
+    /// Largest backoff bound.
+    pub fn backoff_max(&self) -> Duration {
+        self.backoff_max
+    }
+
+    /// Longest time one attempt may take, if set; never beyond the node's
+    /// deadline either way.
+    pub fn attempt_timeout(&self) -> Option<Duration> {
+        self.attempt_timeout
+    }
+
+    /// Says where the API key would come from, looking variables up with
+    /// `env`. Never returns the key itself.
+    pub fn lookup_key(&self, env: EnvLookup<'_>) -> KeyLookup {
+        self.resolve_key(env).0
+    }
+
+    /// Returns the API key, looking variables up with `env`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NodeError::ProviderError`] naming the variable if no key is
+    /// available.
+    pub(crate) fn api_key(&self, env: EnvLookup<'_>) -> Result<String, NodeError> {
+        match self.resolve_key(env) {
+            (_, Some(key)) => Ok(key),
+            (KeyLookup::Missing { name, problem }, None) => Err(NodeError::ProviderError(format!(
+                "environment variable {name} {problem}"
+            ))),
+            (lookup, None) => Err(NodeError::ProviderError(format!(
+                "no API key available ({lookup:?})"
+            ))),
+        }
+    }
+
+    /// Follows the key rules once, so [`lookup_key`](Self::lookup_key) and
+    /// [`api_key`](Self::api_key) cannot disagree.
+    fn resolve_key(&self, env: EnvLookup<'_>) -> (KeyLookup, Option<String>) {
+        let (name, legacy_fallback) = match &self.key {
+            KeySource::InCode(key) => return (KeyLookup::InCode, Some(key.clone())),
+            KeySource::Var {
+                name,
+                legacy_fallback,
+            } => (name, *legacy_fallback),
+        };
+        // `VarError`'s own message can contain the key, so it is not passed on.
+        let problem = match env(name) {
+            Ok(key) if !key.trim().is_empty() => {
+                return (KeyLookup::Var { name: name.clone() }, Some(key));
+            }
+            Ok(_) => "is empty",
+            Err(VarError::NotPresent) => "is not set",
+            Err(VarError::NotUnicode(_)) => "is not valid Unicode",
+        };
+        if legacy_fallback {
+            if let Ok(key) = env(LEGACY_API_KEY_VAR) {
+                if !key.trim().is_empty() {
+                    return (KeyLookup::Legacy, Some(key));
+                }
+            }
+        }
+        let name = name.clone();
+        (KeyLookup::Missing { name, problem }, None)
+    }
+}
+
+impl Default for Provider {
+    /// The provider of a pipeline without a `[provider]` section, ignoring the
+    /// environment's [`BASE_URL_VAR`].
+    fn default() -> Self {
+        Self::from_config(None, &|_| Err(VarError::NotPresent))
+    }
+}
+
+impl fmt::Debug for Provider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let api_key = match &self.key {
+            KeySource::InCode(_) => "<set in code>".to_owned(),
+            KeySource::Var { name, .. } => format!("${name}"),
+        };
+        f.debug_struct("Provider")
+            .field("name", &self.name)
+            .field("base_url", &self.base_url)
+            .field("api_key", &format_args!("{api_key}"))
+            .field("max_attempts", &self.max_attempts)
+            .field("backoff_base", &self.backoff_base)
+            .field("backoff_max", &self.backoff_max)
+            .field("attempt_timeout", &self.attempt_timeout)
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::ffi::OsString;
+
+    use super::*;
+
+    /// Returns a lookup over `vars`; a value of `None` is not valid Unicode.
+    fn env_of(vars: &[(&str, Option<&str>)]) -> impl Fn(&str) -> Result<String, VarError> {
+        let vars: HashMap<String, Option<String>> = vars
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), v.map(str::to_owned)))
+            .collect();
+        move |name| match vars.get(name) {
+            Some(Some(value)) => Ok(value.clone()),
+            Some(None) => Err(VarError::NotUnicode(OsString::from("x"))),
+            None => Err(VarError::NotPresent),
+        }
+    }
+
+    fn custom(name: &str) -> ProviderSpec {
+        ProviderSpec {
+            api_key_env: Some(name.into()),
+            ..ProviderSpec::default()
+        }
+    }
+
+    #[test]
+    fn lookup_key_cases() {
+        let default = Provider::default();
+        let missing = |name: &str, problem| KeyLookup::Missing {
+            name: name.into(),
+            problem,
+        };
+        type Case<'a> = (
+            &'a Provider,
+            &'a [(&'a str, Option<&'a str>)],
+            KeyLookup,
+            Option<&'a str>,
+        );
+        let cases: [Case; 9] = [
+            (
+                &default,
+                &[(API_KEY_VAR, Some("k1"))],
+                KeyLookup::Var {
+                    name: API_KEY_VAR.into(),
+                },
+                Some("k1"),
+            ),
+            (
+                &default,
+                &[(API_KEY_VAR, Some("k1")), (LEGACY_API_KEY_VAR, Some("old"))],
+                KeyLookup::Var {
+                    name: API_KEY_VAR.into(),
+                },
+                Some("k1"),
+            ),
+            (
+                &default,
+                &[(LEGACY_API_KEY_VAR, Some("old"))],
+                KeyLookup::Legacy,
+                Some("old"),
+            ),
+            (
+                &default,
+                &[(API_KEY_VAR, Some(" ")), (LEGACY_API_KEY_VAR, Some("old"))],
+                KeyLookup::Legacy,
+                Some("old"),
+            ),
+            (&default, &[], missing(API_KEY_VAR, "is not set"), None),
+            (
+                &default,
+                &[(API_KEY_VAR, Some(""))],
+                missing(API_KEY_VAR, "is empty"),
+                None,
+            ),
+            (
+                &default,
+                &[(API_KEY_VAR, None), (LEGACY_API_KEY_VAR, Some(""))],
+                missing(API_KEY_VAR, "is not valid Unicode"),
+                None,
+            ),
+            (
+                &Provider::from_config(Some(&custom("MY_KEY")), &env_of(&[])),
+                &[("MY_KEY", Some("k2"))],
+                KeyLookup::Var {
+                    name: "MY_KEY".into(),
+                },
+                Some("k2"),
+            ),
+            // Decision P1: no legacy fallback once `api_key_env` is set.
+            (
+                &Provider::from_config(Some(&custom("MY_KEY")), &env_of(&[])),
+                &[(LEGACY_API_KEY_VAR, Some("old"))],
+                missing("MY_KEY", "is not set"),
+                None,
+            ),
+        ];
+        for (provider, vars, lookup, key) in cases {
+            let env = env_of(vars);
+            assert_eq!(provider.lookup_key(&env), lookup, "{vars:?}");
+            assert_eq!(provider.api_key(&env).ok().as_deref(), key, "{vars:?}");
+        }
+
+        let in_code = Provider::default().with_api_key("secret");
+        assert_eq!(in_code.lookup_key(&env_of(&[])), KeyLookup::InCode);
+        assert_eq!(in_code.api_key(&env_of(&[])), Ok("secret".into()));
+        let debug = format!("{in_code:?}");
+        assert!(debug.contains("api_key: <set in code>"), "{debug}");
+        assert!(!debug.contains("secret"), "{debug}");
+
+        assert_eq!(
+            Provider::default().api_key(&env_of(&[])),
+            Err(NodeError::ProviderError(
+                "environment variable DAG_AGENT_API_KEY is not set".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn base_url_resolution() {
+        let toml = ProviderSpec {
+            base_url: Some("http://toml/v1".into()),
+            ..ProviderSpec::default()
+        };
+        let url = |spec, vars: &[(&str, Option<&str>)]| {
+            Provider::from_config(spec, &env_of(vars))
+                .base_url()
+                .to_owned()
+        };
+        assert_eq!(url(None, &[]), DEFAULT_BASE_URL);
+        assert_eq!(url(Some(&toml), &[]), "http://toml/v1");
+        assert_eq!(
+            url(Some(&toml), &[(BASE_URL_VAR, Some("http://env/v1"))]),
+            "http://env/v1"
+        );
+        assert_eq!(
+            url(Some(&toml), &[(BASE_URL_VAR, Some(" "))]),
+            "http://toml/v1"
+        );
+    }
+
+    #[test]
+    fn defaults_apply() {
+        let provider = Provider::default();
+        assert_eq!(provider.name(), "default");
+        assert_eq!(provider.max_attempts(), 3);
+        assert_eq!(provider.backoff_base(), Duration::from_millis(500));
+        assert_eq!(provider.backoff_max(), Duration::from_secs(8));
+        assert_eq!(provider.attempt_timeout(), None);
+    }
+}

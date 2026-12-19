@@ -171,6 +171,8 @@ fn run(args: &[&str]) -> Output {
         .args(args)
         .current_dir(dir.path())
         .env_remove("FREELLMAPI_API_KEY")
+        .env_remove("DAG_AGENT_API_KEY")
+        .env_remove("DAG_AGENT_BASE_URL")
         .output()
         .unwrap()
 }
@@ -180,7 +182,7 @@ fn plan_needs_an_api_key_but_no_config() {
     let output = run(&["plan", GOAL, "--dry-run"]);
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert_eq!(output.status.code(), Some(1), "{stderr}");
-    assert!(stderr.contains("FREELLMAPI_API_KEY not set"), "{stderr}");
+    assert!(stderr.contains("DAG_AGENT_API_KEY not set"), "{stderr}");
 }
 
 #[test]

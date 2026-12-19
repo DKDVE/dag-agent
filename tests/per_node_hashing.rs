@@ -52,6 +52,8 @@ fn run<S: AsRef<OsStr>>(args: &[S]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_dag-agent"))
         .args(args)
         .env_remove("FREELLMAPI_API_KEY")
+        .env_remove("DAG_AGENT_API_KEY")
+        .env_remove("DAG_AGENT_BASE_URL")
         .output()
         .unwrap()
 }
@@ -322,7 +324,7 @@ fn newer_version_is_refused_by_replay() {
     assert_eq!(stdout(&output), "");
     let stderr = stderr(&output);
     assert_names_newer_line(stderr, &cache, 1);
-    assert!(!stderr.contains("FREELLMAPI_API_KEY"), "{stderr}");
+    assert!(!stderr.contains("API_KEY"), "{stderr}");
 }
 
 #[tokio::test]

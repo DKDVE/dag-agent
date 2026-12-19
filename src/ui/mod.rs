@@ -23,7 +23,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::config::{ConfigError, Dag};
 use crate::engine::{self, NodeExecutor};
-use crate::nodes::RigNodeExecutor;
+use crate::nodes::{Provider, RigNodeExecutor};
 use crate::replay::ResponseCache;
 use crate::state::RunContext;
 use runner::Progress;
@@ -60,11 +60,12 @@ pub struct UiOptions {
 /// [`UiError::Terminal`] if the terminal cannot be used.
 pub fn run(options: UiOptions) -> Result<(), UiError> {
     let dag = Dag::from_toml(&options.config)?;
+    let live = RigNodeExecutor::with_provider(Provider::from_env(dag.provider.as_ref()));
     let mut app = App::new(
         dag,
         options.config,
         ResponseCache::new(options.cache),
-        Arc::new(RigNodeExecutor::new()),
+        Arc::new(live),
         options.context,
     );
     // Enters raw mode and the alternate screen, and restores both on a panic.

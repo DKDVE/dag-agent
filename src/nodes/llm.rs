@@ -1,12 +1,13 @@
 //! A node executor that calls an OpenAI-compatible LLM endpoint through rig.
 
 use std::collections::HashMap;
-use std::env::{self, VarError};
+use std::fmt;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use rig::completion::FinishReason;
 use rig::error::ProviderError;
+use rig::http_client::DynHttpClient;
 use rig::providers::openai::{OpenAI, OpenAIConfig};
 use rig::run::PromptError;
 use rig::AgentBuilder;
@@ -15,8 +16,7 @@ use crate::config::NodeSpec;
 use crate::engine::{NodeError, NodeExecutor};
 use crate::state::RunContext;
 
-const API_KEY_VAR: &str = "FREELLMAPI_API_KEY";
-const BASE_URL: &str = "http://localhost:3001/v1";
+use super::provider::Provider;
 
 /// User message for nodes without inputs, since providers require one.
 const NO_INPUTS_PROMPT: &str = "Complete the task described in your instructions.";
@@ -24,19 +24,72 @@ const NO_INPUTS_PROMPT: &str = "Complete the task described in your instructions
 /// Longest part of a source document that is sent to a model, in characters.
 const MAX_DOCUMENT_CHARS: usize = 8000;
 
-/// Runs nodes against the local OpenAI-compatible endpoint.
+/// Runs nodes against an OpenAI-compatible endpoint.
 ///
-/// The API key is read from `FREELLMAPI_API_KEY` each time a node runs.
+/// The endpoint, API key variable and retry settings come from a
+/// [`Provider`]. The API key is read each time a node runs.
 ///
 /// This executor calls the provider directly. It does not cache responses, so
 /// callers that need reproducible runs must put a cache in front of it.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct RigNodeExecutor;
+#[derive(Clone)]
+pub struct RigNodeExecutor {
+    provider: Provider,
+    /// Transport used instead of rig's shared reqwest client, if set.
+    http: Option<DynHttpClient>,
+}
 
 impl RigNodeExecutor {
-    /// Creates an executor.
+    /// Creates an executor for the provider of a pipeline without a
+    /// `[provider]` section, honouring `DAG_AGENT_BASE_URL`.
     pub fn new() -> Self {
-        Self
+        Self::with_provider(Provider::from_env(None))
+    }
+
+    /// Creates an executor that sends its requests to `provider`.
+    pub fn with_provider(provider: Provider) -> Self {
+        Self {
+            provider,
+            http: None,
+        }
+    }
+
+    /// Sends requests through `http` instead of rig's reqwest client, for
+    /// example through a proxy or, in tests, a fake transport.
+    ///
+    /// This ties dag-agent's public API to rig's transport type.
+    pub fn with_http_client(mut self, http: DynHttpClient) -> Self {
+        self.http = Some(http);
+        self
+    }
+
+    /// Returns the provider this executor sends its requests to.
+    pub fn provider(&self) -> &Provider {
+        &self.provider
+    }
+
+    /// Builds the client for the provider's endpoint, with its API key.
+    fn build_client(&self) -> Result<OpenAI, NodeError> {
+        let key = self.provider.api_key(&|name| std::env::var(name))?;
+        let config = OpenAIConfig::new(key).with_base_url(self.provider.base_url());
+        Ok(match &self.http {
+            Some(http) => config.connect(http.clone()),
+            None => config.client(),
+        })
+    }
+}
+
+impl Default for RigNodeExecutor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for RigNodeExecutor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RigNodeExecutor")
+            .field("provider", &self.provider)
+            .field("custom_transport", &self.http.is_some())
+            .finish()
     }
 }
 
@@ -70,7 +123,7 @@ impl NodeExecutor for RigNodeExecutor {
             )));
         }
         let prompt = user_message(spec, inputs, ctx)?;
-        let client = build_client()?;
+        let client = self.build_client()?;
 
         let budget = &spec.budget;
         // One model call per round of tool calls, plus one for the final answer.
@@ -119,22 +172,6 @@ pub fn parse_model(model: &str) -> Result<&str, NodeError> {
         return Err(NodeError::ValidationError("model name is empty".into()));
     }
     Ok(name)
-}
-
-/// Builds the client for [`BASE_URL`], with the API key from the environment.
-fn build_client() -> Result<OpenAI, NodeError> {
-    // `VarError`'s own message can contain the key, so it is not passed on.
-    let problem = match env::var(API_KEY_VAR) {
-        Ok(key) if !key.trim().is_empty() => {
-            return Ok(OpenAIConfig::new(key).with_base_url(BASE_URL).client());
-        }
-        Ok(_) => "is empty",
-        Err(VarError::NotPresent) => "is not set",
-        Err(VarError::NotUnicode(_)) => "is not valid Unicode",
-    };
-    Err(NodeError::ProviderError(format!(
-        "environment variable {API_KEY_VAR} {problem}"
-    )))
 }
 
 /// Returns the user message for a node: the source document and the task if the

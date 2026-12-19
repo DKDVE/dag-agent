@@ -1,7 +1,6 @@
 //! CLI entry point for dag-agent, a deterministic multi-agent DAG runtime.
 
 use std::collections::HashSet;
-use std::env;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -13,15 +12,13 @@ use clap::{Parser, Subcommand};
 
 use dag_agent::config::{Dag, NodeSpec};
 use dag_agent::engine::{self, NodeOutput};
-use dag_agent::nodes::RigNodeExecutor;
+use dag_agent::nodes::{KeyLookup, Provider, RigNodeExecutor, API_KEY_VAR, LEGACY_API_KEY_VAR};
 use dag_agent::planner::Planner;
 use dag_agent::replay::{CachedExecutor, ResponseCache};
 use dag_agent::state::RunContext;
 use dag_agent::ui::{self, UiOptions};
 
 mod diff;
-
-const API_KEY_VAR: &str = "FREELLMAPI_API_KEY";
 
 /// Runs a pipeline of LLM agents described by a TOML file.
 #[derive(Debug, Parser)]
@@ -120,7 +117,12 @@ async fn main() -> anyhow::Result<ExitCode> {
         document: cli.input.as_deref().map(read_document).transpose()?,
     };
     let cache_path = cli.cache.unwrap_or_else(|| default_cache_path("run"));
+    // Loaded before the UI takes over the terminal, so a bad file and the
+    // deprecation warning stay visible.
+    let dag = Dag::from_toml(&config).context("could not load the pipeline")?;
+    let provider = Provider::from_env(dag.provider.as_ref());
     if cli.ui {
+        warn_legacy_key(&provider);
         ui::run(UiOptions {
             config,
             cache: cache_path,
@@ -130,14 +132,14 @@ async fn main() -> anyhow::Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
 
-    let dag = Dag::from_toml(&config).context("could not load the pipeline")?;
     let layers = engine::topological_sort(&dag.nodes).context("could not order the pipeline")?;
     if cli.validate {
         write_plan(&mut io::stdout().lock(), &layers).context("could not write to stdout")?;
         return Ok(ExitCode::SUCCESS);
     }
 
-    check_run_mode(cli.replay, &cache_path)?;
+    warn_legacy_key(&provider);
+    check_run_mode(cli.replay, &cache_path, &provider)?;
     if cli.verbose {
         eprintln!("seed: {}", cli.seed);
         eprintln!("cache: {}", cache_path.display());
@@ -146,7 +148,7 @@ async fn main() -> anyhow::Result<ExitCode> {
     // Live runs also go through the cache: that is what records the responses
     // a later `--replay` reads.
     let executor = CachedExecutor::new(
-        Box::new(RigNodeExecutor::new()),
+        Box::new(RigNodeExecutor::with_provider(provider)),
         ResponseCache::new(cache_path),
     );
     let outputs = engine::execute(&layers, &executor, &context)
@@ -174,8 +176,11 @@ fn read_document(path: &Path) -> anyhow::Result<String> {
 /// response is not recorded in a cache file either.
 async fn plan(goal: &str, output: Option<&Path>) -> anyhow::Result<()> {
     let cache_path = default_cache_path("plan");
-    check_run_mode(false, &cache_path)?;
-    let llm = Box::new(RigNodeExecutor::new());
+    // A goal has no pipeline file, so only `DAG_AGENT_BASE_URL` can move it.
+    let provider = Provider::from_env(None);
+    warn_legacy_key(&provider);
+    check_run_mode(false, &cache_path, &provider)?;
+    let llm = Box::new(RigNodeExecutor::with_provider(provider));
     let planner = Planner::new(if output.is_some() {
         Box::new(CachedExecutor::new(
             llm,
@@ -235,12 +240,21 @@ fn default_cache_path(kind: &str) -> PathBuf {
     PathBuf::from(format!("runs/{kind}_{timestamp}.jsonl"))
 }
 
+/// Prints a deprecation warning if the API key comes from the old variable.
+///
+/// Called once per run by `main`; the library itself never prints.
+fn warn_legacy_key(provider: &Provider) {
+    if provider.lookup_key(&|name| std::env::var(name)) == KeyLookup::Legacy {
+        eprintln!("warning: {LEGACY_API_KEY_VAR} is deprecated; set {API_KEY_VAR} instead");
+    }
+}
+
 /// Checks that the cache file and API key suit the requested kind of run.
 ///
 /// A live run must not start from an existing cache file, since it would
 /// silently return old responses. A replay needs no API key if its cache file
 /// exists; should a response be missing from it, the node reports the key.
-fn check_run_mode(replay: bool, cache_path: &Path) -> anyhow::Result<()> {
+fn check_run_mode(replay: bool, cache_path: &Path, provider: &Provider) -> anyhow::Result<()> {
     let cache_exists = cache_path
         .try_exists()
         .with_context(|| format!("could not access cache file `{}`", cache_path.display()))?;
@@ -258,10 +272,9 @@ fn check_run_mode(replay: bool, cache_path: &Path) -> anyhow::Result<()> {
             cache_path.display()
         );
     }
-    ensure!(
-        env::var_os(API_KEY_VAR).is_some_and(|key| !key.is_empty()),
-        "{API_KEY_VAR} not set. Export it to run live LLM calls."
-    );
+    if let KeyLookup::Missing { name, .. } = provider.lookup_key(&|name| std::env::var(name)) {
+        anyhow::bail!("{name} not set. Export it to run live LLM calls.");
+    }
     Ok(())
 }
 
