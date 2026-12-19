@@ -84,7 +84,25 @@ diff out1.txt out2.txt && echo "byte-identical"
 ./target/release/dag-agent --diff runs/run1.jsonl runs/run2.jsonl
 ```
 
-`--diff` matches responses by cache key. A node whose prompt, model or input changed has a new key, so it is listed as removed and added rather than as a unified diff.
+`--diff` pairs the two runs by node ID and reports each node once. When a node's cache key changed, it names what changed: `model` and `max_tokens` with their old and new values, the preamble, the input or the `--input` document. An input that changed only because an upstream node's response changed is reported as such. Each changed response is followed by a unified diff. For example, after editing only `writer`'s preamble:
+
+```text
+~ changed: writer
+    preamble changed
+--- writer (run 1)
++++ writer (run 2)
+@@ -1 +1 @@
+-…
++…
+~ changed: critic
+    input changed because upstream `writer` changed
+--- critic (run 1)
+…
+```
+
+Nodes present in only one run are listed as `  removed: <id>` or `+ added: <id>`. A node whose key changed while every recorded part matches is listed as `~ changed (reason unknown): <id>`. The exit code is 1 if anything differs.
+
+Cache files written before per-node hashing have no format version. Their nodes are compared by cache key only and reported as `~ changed: <id>` without a reason, and `--diff` prints a note on stderr naming each such file. A cache file written by a newer dag-agent is refused by `--diff`, `--replay` and the TUI, with an error that says to upgrade.
 
 ### Generate a Plan
 
@@ -197,6 +215,7 @@ Recording needs an API key; the CI replay does not. If a prompt or model changes
 ```text
 src/
 ├── main.rs          CLI entry point
+├── diff.rs          --diff: compares two cache files node by node
 ├── lib.rs           Library modules
 ├── planner.rs       Generates a pipeline from a natural-language goal
 ├── config/          TOML parsing and validation
@@ -216,6 +235,7 @@ tests/
 ├── cli.rs           --validate, --diff and --input flags
 ├── e2e.rs           Run a pipeline, then replay it from its cache
 ├── nodes.rs         Node executors
+├── per_node_hashing.rs  Cache format versions, key components and --diff reasons
 ├── planner.rs       Planner and the plan subcommand
 ├── replay.rs        Cache hits and misses
 └── ui.rs            TUI on a headless backend
