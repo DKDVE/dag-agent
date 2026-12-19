@@ -1,6 +1,6 @@
 # 00 — Evidence for "why Rust" (benchmarks)
 
-**Status:** Approved
+**Status:** Plan in review
 **Backlog item:** 00 · **Depends on:** none for the benchmarks; 05 for the README numbers (Decision 00.5)
 
 ## What
@@ -85,4 +85,100 @@ Recorded from the person's answers on 2026-12-18.
 
 ## How
 
-_Left empty until Status is `Approved`._
+### Design
+
+**1. Criterion benchmarks (AC1).** New file `benches/core.rs`, registered in `Cargo.toml` as `[[bench]] name = "core"`, `harness = false`. It uses only the public library API (`config::Dag`, `engine::topological_sort`, `engine::execute`, `replay::{ResponseCache, CachedExecutor}`, `nodes::MockNodeExecutor`, `state::RunContext`). The inner executor behind `CachedExecutor` is `MockNodeExecutor::new(Vec::<(String, String)>::new())` (`src/nodes/mock.rs:21`), which fails every call, never `RigNodeExecutor`: a cache miss becomes an error, never a live call. The replay and lookup benchmarks work on copies of `ci/baseline.jsonl` and of the synthetic cache in a `tempfile` directory, so nothing can be appended under `ci/`. Benchmark IDs, which item 05's AC9 greps for:
+
+| ID | What it measures |
+|---|---|
+| `topological_sort` | `engine::topological_sort` on the nodes of `pipeline.toml` |
+| `cache_key` | `ResponseCache::key` for the `writer` node's real arguments; its input is built by hand as `"## researcher\n\n<researcher response>"`, since `format_inputs` is crate-private |
+| `replay_pipeline` | a full `engine::execute` of `pipeline.toml` through `CachedExecutor` over `ci/baseline.jsonl`, on a current-thread tokio runtime built once outside the timed loop with `Builder::new_current_thread().enable_all()`, since `run_node` wraps every node in `tokio::time::timeout` (`src/engine/mod.rs:185`) and panics without the time driver |
+| `cache_lookup_1000/last` and `cache_lookup_1000/first` | one `ResponseCache::get` hit on the last line (best case: `get` scans lazily from the end, `src/replay/mod.rs:90-94`) and on the first line (worst case: every line parsed) of a synthetic 1,000-line cache (Risks) |
+
+`main` is written by hand (`fn main() -> anyhow::Result<()>`, building `Criterion::default().configure_from_args()` and ending with `final_summary()`) instead of `criterion_main!`, so fixture loading uses `?` and no `.unwrap()`/`.expect()` is needed (CLAUDE.md). Timed async work is `b.iter(|| rt.block_on(...))`, so criterion's `async_tokio` feature is not needed and `[dev-dependencies]` stays unchanged. Before timing `replay_pipeline` it runs the replay once and returns an error unless it succeeds and the output of the one node no other node consumes (`critic`), plus `"\n"`, equals `ci/expected.txt`. Inside timed closures results are passed to `criterion::black_box`, not unwrapped. Paths come from `env!("CARGO_MANIFEST_DIR")`. No `std::sync::Mutex` is used.
+
+**2. Python baselines (AC2).** Both read the same flags as dag-agent (`--config`, `--validate`, `--replay`, `--cache`); `--input` is not supported and is a usage error (exit 2), since no measured run uses it.
+
+- `bench/python/minimal/dag_minimal.py`: one file, standard library only (`tomllib`, `json`, `hashlib`, `argparse`), runs under `python3 -I -S`. Checks the Python version before importing `tomllib` and exits 2 with a clear message on Python older than 3.11. Known differences from serde_json, none of which occur in `ci/baseline.jsonl`: Python's `json` keeps the last of duplicate fields and accepts lone surrogate escapes, where serde_json rejects both, Python's `json` also accepts `NaN` and `Infinity`, which serde_json rejects; and serde's derived `Deserialize` accepts a four-string JSON array as an entry. The baselines reject duplicate fields and non-finite numbers, accept a four-string array, and leave lone surrogates as the one documented difference.
+  - Load: `tomllib`, then the same checks as `Dag::validate` (`src/config/mod.rs`): unknown top-level keys, unknown `budget`/`tools` keys, duplicate IDs, the `openai:<name>` model rule, unknown inputs, cycles. Failure prints an error to stderr and exits 1; error texts need not match dag-agent's.
+  - Order: the same layered Kahn algorithm as `engine::topological_sort` (`src/engine/mod.rs:53`), including sorting each next layer by declaration index.
+  - `--validate`: prints the lines of `write_plan` (`src/main.rs:213-223`).
+  - `--replay`: for each node in layer order, builds the input as `format_inputs` does (`src/nodes/llm.rs:176-194`; the fixed `NO_INPUTS_PROMPT` text for a node without inputs), computes `ResponseCache::key` (`src/replay/mod.rs:59-82`: SHA-256 of node ID, input, the full `model` string with its `openai:` prefix, preamble and the node's `budget.max_tokens` in decimal (default 4096), joined by `|`, no document), and looks it up like `ResponseCache::get`: read the file as bytes, split on `b"\n"`, decode and parse each line on its own inside `try/except ValueError`, skip lines that are not JSON objects with string `key`, `node_id`, `response` and `ts` (extra fields accepted), latest match wins. A miss exits 1 ("cache miss for node …"); it never calls a provider. Prints final outputs as `write_final_outputs` does: nodes no other node consumes, in execution (layer) order, `=== id ===` headers only when there are several, written as UTF-8 to `sys.stdout.buffer` so the locale under `-I` cannot change the bytes.
+- `bench/python/idiomatic/dag_idiomatic.py` with `requirements.in` (listing only `openai` and `langgraph`) and `requirements.txt`, generated from it by pip-tools' `pip-compile --generate-hashes` under Python 3.13 (pip-tools runs in a throwaway venv and is not a project dependency). That pins the full dependency tree and records the hash of every published file of each pinned version, wheels for all platforms and Python versions included, so `pip install --require-hashes` works on the CI runner and on local machines alike, and venv size and import time do not drift between releases. The pins must install on Python 3.13 (CI) and on 3.11 or later (local runs, Open question 2). It does the same work the way a Python user would ship it: a `langgraph.graph.StateGraph` with one node function per pipeline node, a join edge (`add_edge([inputs…], node)`) for each node with inputs so it runs once after all of them, and a dict-merge reducer on the state so nodes in one superstep do not conflict, compiled once; outputs are printed in dag-agent's layer order, not completion order; each node function computes the key and reads the cache, and an `openai.OpenAI` client is constructed (with a dummy key and dag-agent's default base URL) for the miss path but never called in replay: a miss exits 1. `--validate` builds and compiles the graph (so the import and graph-building cost is paid) and prints the same layer listing, computed with the same algorithm as `minimal`, since langgraph has no layer API. The two baselines share no code, so each is self-contained.
+
+**3. Comparison script (AC3, AC4, AC6).** `bench/compare.py`, standard library only, Linux only (reads `/proc`). All paths are resolved from `Path(__file__).resolve().parent.parent`, so it runs from any directory. It is the "one documented command": `python3 bench/compare.py --binary target/release/dag-agent`. Steps:
+
+1. Checks Python ≥ 3.11 and exits 2 with a clear message otherwise (Open question 2).
+2. Builds two venvs under `target/bench/` (already git-ignored), or reuses them if they already hold the same `requirements.txt` (so the second CI run skips `pip install`), with `python3 -m venv --without-pip`: `minimal` stays empty; `idiomatic` gets `requirements.txt` installed with the outer interpreter's pip, `python3 -m pip --python <venv>/bin/python install -r …`, so pip itself is not counted in the venv.
+3. Every child process is started with an environment from which `FREELLMAPI_API_KEY`, `DAG_AGENT_API_KEY`, `OPENAI_API_KEY` and every `LANGCHAIN_*`/`LANGSMITH_*` variable are removed, and every run uses a copy of `ci/baseline.jsonl` in `target/bench/`, so a cache miss cannot go live, send tracing data, or append to `ci/`.
+4. Output check (AC2): runs dag-agent, `minimal` (also once under `-I -S`) and `idiomatic` in both modes on `pipeline.toml` and `ci/baseline.jsonl`, and compares stdout bytes. Any difference prints a unified diff and exits 1. This is the only check whose result decides the exit code; setup failures (venv, pip) also exit non-zero, but no measured number ever does.
+5. Timing and memory: for each implementation and mode, 3 discarded warm-up runs, then `--runs` measured runs (default and minimum 20). Each run is a fresh process launched through GNU time, `/usr/bin/time -f %M -o <file> <command>`, so the figure is read from its own file and never mixed with the child's stderr; wall time is `time.perf_counter_ns` around the whole launch, and peak RSS is GNU time's `%M` (KiB × 1024 = bytes). Peak RSS is not taken from Python's `os.wait4`: on Linux a child's `ru_maxrss` includes the pre-exec address space copied from the parent, and a measured `/bin/true` reported 11,136 KiB that way against 1,152 KiB through GNU time (checked 2026-12-19). A control row measures `/bin/true` the same way, showing the launch overhead in both time and memory; a control peak RSS above 2 MiB is flagged in the table as a broken method. Timed command lines, shown in the table: `target/bench/dag-agent <args>`, `target/bench/venv-minimal/bin/python -I bench/python/minimal/dag_minimal.py <args>` and `target/bench/venv-idiomatic/bin/python -I bench/python/idiomatic/dag_idiomatic.py <args>`; `site` is not skipped for either Python baseline, so their start-up costs compare fairly. Reported: median wall time per mode, labelled "start-up time (fresh process, warm file cache)", and the maximum peak RSS over the `--replay` runs.
+6. Sizes: dag-agent is a stripped copy of `--binary` (`strip -o` into `target/bench/`, then `os.stat().st_size`; after item 05, `strip = true` makes this a no-op copy). For each Python baseline: (a) `du -sb` of its own files plus its venv, symlinks not followed; (b) `du -sb` of `sys.base_prefix`, on its own row, with a warning in the table when that is `/usr` (a system Python, which over-counts).
+7. Environment block: CPU model (`/proc/cpuinfo`), `os.cpu_count()`, `MemTotal` (`/proc/meminfo`), OS (`/etc/os-release` `PRETTY_NAME` and `platform.release()`), `rustc --version`, and `platform.python_version()` plus `sys.base_prefix` of the interpreter running the baselines.
+8. Writes the table as Markdown to stdout and, with `--json-out FILE`, the raw numbers as JSON.
+
+A second mode, `python3 bench/compare.py stability A.json B.json`, prints for every timing metric the two medians and their relative difference, marks those over 10 % (AC4), and always exits 0 (Decision 00.4).
+
+**4. CI (AC3, AC4, AC6; Open question 1).** The existing `replay` job in `.github/workflows/dag-agent.yml` already builds `--release` for its replay diff. The new steps go in that same job and reuse its `target/release/dag-agent`, so this item adds no second release build. When item 05 adds its size-check job, its plan moves these steps there or keeps a single release build some other way (05's Open question 1). New steps, after the replay diff:
+
+```yaml
+- uses: actions/setup-python@v5
+  with:
+    python-version: "3.13"
+- run: test -x /usr/bin/time || (sudo apt-get update && sudo apt-get install -y time)
+- run: python3 bench/compare.py --binary target/release/dag-agent --json-out bench1.json > bench1.md
+- run: python3 bench/compare.py --binary target/release/dag-agent --json-out bench2.json > bench2.md
+- run: python3 bench/compare.py stability bench1.json bench2.json > stability.md
+- if: always()
+  run: for f in bench1.md stability.md; do [ -f "$f" ] && cat "$f"; done >> "$GITHUB_STEP_SUMMARY"
+```
+
+No step compares a number with a threshold.
+
+**5. Documentation.** `bench/README.md` gives the one command, its prerequisites (Linux; Python ≥ 3.11 with the `venv` module, which Debian and Ubuntu ship separately as `python3-venv`; `pip` 22.3 or later for `pip --python`; GNU `time` at `/usr/bin/time`; `strip`; a release build), how memory is measured and why (step 5), and what each row means, including that start-up time is a fresh process with a warm file cache, not a cold start. The README results table (AC5, second half) waits for item 05 (Decision 00.5); see "Needs a person" below.
+
+### Files touched
+
+- `Cargo.toml`: `[[bench]] name = "core"`, `harness = false`; `exclude = ["/bench/"]` under `[package]`, anchored to the package root. `[dependencies]` and `[dev-dependencies]` unchanged (`criterion` 0.5, `tempfile` and `anyhow` already available).
+- New: `benches/core.rs`, `bench/README.md`, `bench/compare.py`, `bench/python/minimal/dag_minimal.py`, `bench/python/idiomatic/dag_idiomatic.py`, `bench/python/idiomatic/requirements.in`, `bench/python/idiomatic/requirements.txt`, `tests/benchmarks.rs`.
+- `.github/workflows/dag-agent.yml`: the steps above.
+- This spec: a new `## Pre-05 baseline` section (AC5).
+- Not touched: `src/`, `ci/baseline.jsonl`, `ci/expected.txt`. No public API change.
+
+### Test plan
+
+| AC | Check |
+|---|---|
+| AC1 | `env -u FREELLMAPI_API_KEY -u DAG_AGENT_API_KEY cargo bench` (AC1's exact command) exits 0 and lists the benchmark IDs above; the pre-check in `main` fails the run if replay would miss the cache. |
+| AC2 | `bench/compare.py` output check (step 4), run in CI; plus `tests/benchmarks.rs::minimal_baseline_matches_dag_agent`, an integration test that runs `python3 -I -S bench/python/minimal/dag_minimal.py` in both modes and checks that both exit with code 0 and that their stdout is identical, against `env!("CARGO_BIN_EXE_dag-agent")`. Paths are absolute, from `env!("CARGO_MANIFEST_DIR")`. It copies `ci/baseline.jsonl` into a `tempfile` directory and points both implementations at the copy, and runs dag-agent with `.env_remove("FREELLMAPI_API_KEY")` and `.env_remove("DAG_AGENT_API_KEY")`, as `tests/cli.rs:14` does. When no `python3` ≥ 3.11 is on `PATH` it prints `SKIPPED: minimal_baseline_matches_dag_agent needs python3 >= 3.11` to stderr and returns, so `cargo test` keeps working without Python; the CI comparison step always runs the full check. The idiomatic baseline needs its venv and is checked by `compare.py` only. |
+| AC3 | Run `compare.py` locally and in CI; check the table has 3 columns, the four metric rows, the interpreter row and the environment block; CI's block shows Python `3.13.x`; `grep -n 'python-version' .github/workflows/*.yml` shows `3.13`. |
+| AC4 | The two CI runs and the `stability` output in the job summary. |
+| AC5 | `grep` for the `## Pre-05 baseline` table in this spec. |
+| AC6 | The job summary of a CI run; the workflow diff contains no threshold. |
+| AC7 | `git diff master -- Cargo.toml` (no line between `[dependencies]` and the next header changes), `cargo package --list --allow-dirty \| grep -c '^bench/'` prints `0`, `git diff --exit-code master -- ci/`. |
+
+No proptest is added: this item changes no algorithm, and the topological-sort invariants already have proptests in `src/engine/mod.rs`.
+
+### Cache format and determinism
+
+The cache format is only read. Every measured dag-agent run is `--replay` over a copy of the committed `ci/baseline.jsonl`, through `CachedExecutor`, so outputs are fixed and no provider is contacted. Four guards keep a cache miss from going live or writing to `ci/`: the benches put `MockNodeExecutor` (which fails every call) behind `CachedExecutor`; `compare.py` removes every API-key and tracing variable from its children's environment; `tests/benchmarks.rs` removes both API-key variables and uses a copy; and all of them work on copies, never on `ci/baseline.jsonl` itself. The Python baselines exit 1 on a miss. `ci/baseline.jsonl` and `ci/expected.txt` are unchanged. Later items change what this item mirrors: item 01 makes `ResponseCache::get` return `Result` (Decision 01.12), so `benches/core.rs` needs a small update, and adds the format-version check, which both Python baselines must copy to stay equal work; item 07 adds tools to the key, which they must also follow. AC2's output check catches a baseline that falls behind.
+
+### Size and build time
+
+No dependency is added to `[dependencies]`, so the shipped binary is unchanged. `criterion` is already a dev-dependency that `cargo test` compiles today, so this item adds no new compile cost to `cargo test`; `cargo clippy --all-targets` in `/verify` now also compiles `benches/core.rs`. CI time grows by the Python setup and `pip install` (about 30 s) plus two comparison runs: about 3 implementations × 2 modes × 23 runs each, dominated by the idiomatic baseline's imports at roughly 1 s per run, so about 1.5 to 2 minutes per run and 3 to 4 minutes for both.
+
+### Steps (one commit each)
+
+1. `Cargo.toml` `[[bench]]` and `exclude`; `benches/core.rs` with the four benchmarks. Check: `cargo bench --bench core`, `cargo clippy --all-targets -- -D warnings`. (AC1, AC7)
+2. `bench/python/minimal/dag_minimal.py` and `tests/benchmarks.rs`; the test first, failing until the script exists. (AC2)
+3. `bench/python/idiomatic/` with `requirements.in` and the hashed `requirements.txt`. Check: install it with `--require-hashes` in scratch venvs on Python 3.13, 3.12 and 3.11; if 3.11 or 3.12 misses a dependency because pip-compile resolved markers for 3.13 only, recompile under 3.11 and recheck all three. Then run `dag_idiomatic.py` in both modes and `diff` against dag-agent. (AC2)
+4. `bench/compare.py` and `bench/README.md`; run it locally against a release build. (AC2, AC3, AC4)
+5. CI steps in `.github/workflows/dag-agent.yml`. (AC3, AC4, AC6)
+6. `/verify`, rust-reviewer, tick criteria, `Ready to merge`.
+
+### Needs a person
+
+- **The reference numbers need a CI run.** The reference machine is an `ubuntu-latest` runner (Decision 00.3), and Claude never pushes, so the `## Pre-05 baseline` table (AC5, first half), the CI job summary (AC6) and the two-run comparison (AC4) can only be produced after a person pushes the branch. At `Ready to merge` these three criteria will be unchecked; once a CI run exists, its job-summary table is copied into the spec in one more commit.
+- **Setup failures and AC6.** AC6 says the benchmark step's exit code is that of the AC2 output check only. This plan also lets setup failures (venv creation, `pip install`) fail the step, since without them there is nothing to measure; no measured number ever fails it. If you read AC6 as excluding setup failures too, say so and the step will report them without failing.
+- **AC5's README half comes later.** It waits for item 05 to be `Done` (Decision 00.5). This plan proposes doing it as a follow-up commit after 05 is merged, re-running `compare.py` on the reference machine, rather than holding item 00 open until then.
