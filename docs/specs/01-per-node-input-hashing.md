@@ -1,6 +1,6 @@
 # 01 — Per-node input hashing
 
-**Status:** Ready to merge
+**Status:** Done
 **Backlog item:** 01 · **Depends on:** none
 
 ## What
