@@ -1,6 +1,6 @@
 # 06 — `cargo publish` readiness
 
-**Status:** In review
+**Status:** Approved
 **Backlog item:** 06 · **Depends on:** 01 (`ResponseCache::key_for`), 02, 03, 05
 
 ## What

@@ -1,6 +1,6 @@
 # 01 — Per-node input hashing
 
-**Status:** In review
+**Status:** Approved
 **Backlog item:** 01 · **Depends on:** none
 
 ## What

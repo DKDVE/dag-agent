@@ -1,6 +1,6 @@
 # 03 — Multi-provider failover
 
-**Status:** In review
+**Status:** Approved
 **Backlog item:** 03 · **Depends on:** 01, 02 · **Must land before:** 06
 
 ## What

@@ -1,6 +1,6 @@
 # 07 — WASM sandbox for tools
 
-**Status:** In review
+**Status:** Approved
 **Backlog item:** 07 · **Depends on:** 01 (`ResponseCache::key_for`, the cache format-version policy, `--diff`'s pairing and reasons, AC4–AC6, and unknown fields ignored, AC10), 06 (README "Optional features" section)
 
 ## What

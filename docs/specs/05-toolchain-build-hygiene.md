@@ -1,6 +1,6 @@
 # 05 — Toolchain and build hygiene
 
-**Status:** In review
+**Status:** Approved
 **Backlog item:** 05 · **Depends on:** 00's criterion benchmarks, for AC9 only (00's README numbers in turn wait for this item, Decision 00.5)
 
 ## What
