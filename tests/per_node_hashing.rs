@@ -355,3 +355,160 @@ async fn newer_version_blocks_tui_live_run() {
     assert_eq!(ui.calls.load(Ordering::SeqCst), 0);
     assert_eq!(std::fs::read_to_string(&cache).unwrap(), contents);
 }
+
+/// A version 0 line, as written before this item.
+fn v0(key: &str, node_id: &str, response: &str) -> Value {
+    serde_json::json!({"key": key, "node_id": node_id, "response": response, "ts": "t"})
+}
+
+/// A version 1 line whose components are placeholders; tests change them.
+fn v1(key: &str, node_id: &str, response: &str) -> Value {
+    serde_json::json!({
+        "version": 1,
+        "key": key,
+        "node_id": node_id,
+        "response": response,
+        "ts": "t",
+        "components": {
+            "input_hash": "input",
+            "preamble_hash": "preamble",
+            "document_hash": null,
+            "model": "openai:auto",
+            "max_tokens": 4096,
+        },
+        "upstream": {},
+    })
+}
+
+/// Writes `lines` to `dir/name`.
+fn write_lines(dir: &Path, name: &str, lines: &[Value]) -> PathBuf {
+    let path = dir.join(name);
+    let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+/// Runs `--diff old new`.
+fn diff(old: &Path, new: &Path) -> Output {
+    run(&[OsStr::new("--diff"), old.as_os_str(), new.as_os_str()])
+}
+
+/// Runs `--diff` on two files holding `old` and `new`.
+fn diff_lines(old: &[Value], new: &[Value]) -> Output {
+    let dir = tempfile::tempdir().unwrap();
+    let old = write_lines(dir.path(), "old.jsonl", old);
+    let new = write_lines(dir.path(), "new.jsonl", new);
+    diff(&old, &new)
+}
+
+/// The note `--diff` prints for a file with version 0 lines.
+fn note(path: &Path) -> String {
+    format!(
+        "note: `{}` has entries without a format version; \
+         their nodes are compared by cache key only\n",
+        path.display()
+    )
+}
+
+#[test]
+fn last_entry_per_node_id_wins() {
+    let old = [v1("k1", "writer", "one\n"), v1("k2", "writer", "two\n")];
+
+    // Only the last line of `writer` is compared, and it matches.
+    let output = diff_lines(&old, &[v1("k2", "writer", "two\n")]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "");
+    assert_eq!(stderr(&output), "");
+
+    // Compared with the first line, the node is reported once, as changed.
+    let output = diff_lines(&[v1("k2", "writer", "two\n")], &old[..1]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let stdout = stdout(&output);
+    assert!(stdout.starts_with("~ "), "{stdout}");
+    assert!(stdout.contains("--- writer (run 1)\n+++ writer (run 2)\n"));
+    assert!(stdout.contains("-two\n+one\n"), "{stdout}");
+    assert!(!stdout.contains("removed") && !stdout.contains("added"));
+}
+
+#[test]
+fn old_format_falls_back_to_key_matching() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+
+    // One file wholly version 0: matched by key, one note for that file.
+    let old = write_lines(
+        dir,
+        "old.jsonl",
+        &[
+            v0("k1", "researcher", "r\n"),
+            v0("k2", "writer", "w\n"),
+            v0("k2", "writer", "w\n"),
+        ],
+    );
+    let new = write_lines(
+        dir,
+        "new.jsonl",
+        &[v1("k1", "researcher", "r\n"), v1("k3", "writer", "w2\n")],
+    );
+    let output = diff(&old, &new);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        "~ changed: writer\n--- writer (run 1)\n+++ writer (run 2)\n\
+         @@ -1 +1 @@\n-w\n+w2\n"
+    );
+    assert_eq!(stderr(&output), note(&old));
+
+    // Both files version 0, same node ID, different keys: changed, no reason.
+    let both = write_lines(dir, "both.jsonl", &[v0("k4", "writer", "w\n")]);
+    let output = diff(&old, &both);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        "  removed: researcher\n~ changed: writer\n"
+    );
+    assert_eq!(stderr(&output), format!("{}{}", note(&old), note(&both)));
+
+    // The same file twice: no differences, and one note.
+    let output = diff(&old, &old);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "");
+    assert_eq!(stderr(&output), note(&old));
+}
+
+#[test]
+fn newer_version_is_refused_by_diff() {
+    let dir = tempfile::tempdir().unwrap();
+    let good = write_lines(dir.path(), "good.jsonl", &[v1("k", "writer", "w")]);
+    let newer = dir.path().join("newer.jsonl");
+    std::fs::write(
+        &newer,
+        format!("{}\n{NEWER_LINE}\n", v0("k", "writer", "w")),
+    )
+    .unwrap();
+    for (old, new) in [(&good, &newer), (&newer, &good)] {
+        let output = diff(old, new);
+        assert_ne!(output.status.code(), Some(0));
+        assert_eq!(stdout(&output), "");
+        assert_names_newer_line(stderr(&output), &newer, 2);
+    }
+}
+
+#[test]
+fn diff_ignores_unknown_fields() {
+    let old = v1("k1", "writer", "one\n");
+    let mut new = v1("k2", "writer", "two\n");
+    new["components"]["preamble_hash"] = "other".into();
+    let with_extra = |line: &Value| {
+        let mut line = line.clone();
+        line["tools_hash"] = "abc".into();
+        line["components"]["future"] = true.into();
+        line
+    };
+    let plain = diff_lines(std::slice::from_ref(&old), std::slice::from_ref(&new));
+    let extra = diff_lines(&[with_extra(&old)], &[with_extra(&new)]);
+    assert_eq!(plain.status.code(), Some(1), "{}", stderr(&plain));
+    assert_eq!(extra.status, plain.status);
+    assert_eq!(stdout(&extra), stdout(&plain));
+    assert_eq!(stderr(&extra), "");
+}

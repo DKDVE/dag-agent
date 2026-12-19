@@ -102,8 +102,15 @@ async fn main() -> anyhow::Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     if let Some([old, new]) = cli.diff.as_deref() {
-        let (old, new) = (diff::read_responses(old)?, diff::read_responses(new)?);
-        let differs = diff::write_diff(&mut io::stdout().lock(), &old, &new)
+        // Both files are read before anything is printed, so a refused or
+        // malformed file prints nothing on stdout.
+        let (old_run, new_run) = (diff::read_run(old)?, diff::read_run(new)?);
+        diff::write_notes(
+            &mut io::stderr().lock(),
+            &[(old, &old_run), (new, &new_run)],
+        )
+        .context("could not write to stderr")?;
+        let differs = diff::write_diff(&mut io::stdout().lock(), &old_run, &new_run)
             .context("could not write to stdout")?;
         return Ok(ExitCode::from(u8::from(differs)));
     }
