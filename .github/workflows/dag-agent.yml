@@ -14,3 +14,14 @@ jobs:
       # Replays from the committed cache, so no API key is needed.
       - run: cargo run --release -- --config pipeline.toml --replay --cache ci/baseline.jsonl > actual.txt
       - run: diff ci/expected.txt actual.txt
+      # Benchmarks (spec 00): report only. No step compares a number with a
+      # threshold; setup failures and an output mismatch still fail the job.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: test -x /usr/bin/time || (sudo apt-get update && sudo apt-get install -y time)
+      - run: python3 bench/compare.py --binary target/release/dag-agent --json-out bench1.json > bench1.md
+      - run: python3 bench/compare.py --binary target/release/dag-agent --json-out bench2.json > bench2.md
+      - run: python3 bench/compare.py stability bench1.json bench2.json > stability.md
+      - if: always()
+        run: for f in bench1.md stability.md; do if [ -f "$f" ]; then cat "$f"; fi; done >> "$GITHUB_STEP_SUMMARY"

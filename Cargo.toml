@@ -3,6 +3,8 @@ name = "dag-agent"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
+# Benchmark baselines are for this repository only, not the published crate.
+exclude = ["/bench/"]
 
 [dependencies]
 rig = "0.47"
@@ -26,3 +28,7 @@ similar = "2"
 proptest = "1"
 criterion = "0.5"
 tempfile = "3.27"
+
+[[bench]]
+name = "core"
+harness = false
