@@ -1,6 +1,6 @@
 # 00 — Evidence for "why Rust" (benchmarks)
 
-**Status:** Ready to merge
+**Status:** Done
 **Backlog item:** 00 · **Depends on:** none for the benchmarks; 05 for the README numbers (Decision 00.5)
 
 ## What
