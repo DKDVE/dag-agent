@@ -1,6 +1,6 @@
 # 02 — Configurable provider, retries and backoff
 
-**Status:** Ready to merge
+**Status:** Done
 **Backlog item:** 02 · **Depends on:** none
 
 ## What
