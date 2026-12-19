@@ -23,7 +23,6 @@ Draft ──▶ In review ──▶ Approved ──▶ Plan in review ──▶ 
 | `Done` | **Person** | Merged |
 
 ## Commands
-
 | Command | What it does |
 |---|---|
 | `/write-specs` | Writes a spec for every backlog item that has none. No code changes. |
@@ -36,11 +35,11 @@ Items are worked on in this order. The backlog, with evidence from the code, is 
 
 | # | Item | Spec | Status |
 |---|---|---|---|
-| 00 | Evidence for "why Rust" (benchmarks) | — | Not started |
-| 01 | Per-node input hashing | — | Not started |
-| 02 | Configurable provider, retries and backoff | — | Not started |
-| 03 | Multi-provider failover | — | Not started |
-| 04 | Iterative plan refinement | — | Not started |
-| 05 | Toolchain and build hygiene | — | Not started |
-| 06 | `cargo publish` readiness | — | Not started |
-| 07 | WASM sandbox for tools | — | Not started |
+| 00 | Evidence for "why Rust" (benchmarks) | [00-why-rust-benchmarks.md](00-why-rust-benchmarks.md) | Approved |
+| 01 | Per-node input hashing | [01-per-node-input-hashing.md](01-per-node-input-hashing.md) | Approved |
+| 02 | Configurable provider, retries and backoff | [02-provider-config-retries.md](02-provider-config-retries.md) | Approved |
+| 03 | Multi-provider failover | [03-multi-provider-failover.md](03-multi-provider-failover.md) | Approved |
+| 04 | Iterative plan refinement | [04-iterative-plan-refinement.md](04-iterative-plan-refinement.md) | Approved |
+| 05 | Toolchain and build hygiene | [05-toolchain-build-hygiene.md](05-toolchain-build-hygiene.md) | Approved |
+| 06 | `cargo publish` readiness | [06-cargo-publish-readiness.md](06-cargo-publish-readiness.md) | Approved |
+| 07 | WASM sandbox for tools | [07-wasm-tool-sandbox.md](07-wasm-tool-sandbox.md) | Approved |
