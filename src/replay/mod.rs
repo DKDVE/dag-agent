@@ -2,7 +2,7 @@
 
 mod error;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
@@ -17,15 +17,128 @@ use crate::engine::{NodeError, NodeExecutor};
 use crate::nodes::format_inputs;
 use crate::state::RunContext;
 
-pub use error::ReplayError;
+pub use error::{LineError, ReplayError};
+
+/// The newest cache line format this dag-agent reads and the one it writes.
+///
+/// A line without a `version` field is version 0. Version 1 adds
+/// [`CacheEntry::components`] and [`CacheEntry::upstream`]. The version is only
+/// raised when the meaning of an existing field changes; new optional fields
+/// keep it, and readers ignore fields they do not know.
+pub const FORMAT_VERSION: u32 = 1;
 
 /// One line of the cache file.
-#[derive(Debug, Serialize, Deserialize)]
-struct CacheEntry {
-    key: String,
-    node_id: String,
-    response: String,
-    ts: String,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct CacheEntry {
+    /// Format version of the line; 0 if the line has no `version` field.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub version: u32,
+    /// Cache key, as returned by [`ResponseCache::key`]. Lookups match on it.
+    pub key: String,
+    /// ID of the node that produced the response.
+    pub node_id: String,
+    /// The node's response.
+    pub response: String,
+    /// When the line was written, in RFC 3339 format.
+    pub ts: String,
+    /// The parts of the key, recorded so that two runs can be compared.
+    /// `None` on version 0 lines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub components: Option<KeyComponents>,
+    /// For each input node ID, the hex-encoded SHA-256 of the response it fed
+    /// into this node; empty for a node without inputs. `None` on version 0
+    /// lines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<BTreeMap<String, String>>,
+}
+
+/// The parts of a cache key other than the node ID, as recorded in a line.
+///
+/// Text is stored as hex-encoded SHA-256 hashes; the model and `max_tokens`
+/// are stored as they are, so that a change can show the old and new values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct KeyComponents {
+    /// Hash of the node's formatted inputs, or of the fixed prompt that a
+    /// node without inputs is given.
+    pub input_hash: String,
+    /// Hash of the agent's preamble.
+    pub preamble_hash: String,
+    /// Hash of the run's source document; `None` if the run has none.
+    pub document_hash: Option<String>,
+    /// The model the node asked for (`spec.agent.model`).
+    pub model: String,
+    /// The node's `max_tokens` budget.
+    pub max_tokens: u32,
+}
+
+/// A cache key together with the parts recorded next to it, as built by
+/// [`ResponseCache::key_for`] and stored by [`ResponseCache::put`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CacheKey {
+    /// The key lookups match on, as returned by [`ResponseCache::key`].
+    pub key: String,
+    /// ID of the node.
+    pub node_id: String,
+    /// The parts of the key other than the node ID.
+    pub components: KeyComponents,
+    /// For each input node ID, the hex-encoded SHA-256 of its response.
+    pub upstream: BTreeMap<String, String>,
+}
+
+/// Only the version of a line, so it can be read when nothing else can.
+#[derive(Deserialize)]
+struct VersionProbe {
+    #[serde(default)]
+    version: u32,
+}
+
+fn is_zero(version: &u32) -> bool {
+    *version == 0
+}
+
+impl CacheEntry {
+    /// Parses one line of a cache file.
+    ///
+    /// Fields this dag-agent does not know are ignored.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LineError::Newer`] if the line has a format version above
+    /// [`FORMAT_VERSION`], even if its other fields cannot be read, and
+    /// [`LineError::Malformed`] if it is not a valid entry.
+    pub fn from_json_line(line: &[u8]) -> Result<Self, LineError> {
+        match serde_json::from_slice::<Self>(line) {
+            Ok(entry) if entry.version > FORMAT_VERSION => Err(LineError::Newer {
+                found: entry.version,
+            }),
+            Ok(entry) => Ok(entry),
+            Err(error) => match probe_version(line) {
+                Some(found) if found > FORMAT_VERSION => Err(LineError::Newer { found }),
+                _ => Err(LineError::Malformed(error)),
+            },
+        }
+    }
+}
+
+/// Returns the format version of a line, or `None` if it cannot be read.
+fn probe_version(line: &[u8]) -> Option<u32> {
+    serde_json::from_slice::<VersionProbe>(line)
+        .ok()
+        .map(|probe| probe.version)
+}
+
+/// Returns the number (from 1) and version of the first of `lines` with a
+/// format version above [`FORMAT_VERSION`]. Lines that cannot be read are
+/// skipped. `lines` start at line `first_number`.
+fn first_newer(lines: &[&[u8]], first_number: usize) -> Option<(usize, u32)> {
+    lines.iter().enumerate().find_map(|(index, line)| {
+        probe_version(line)
+            .filter(|&version| version > FORMAT_VERSION)
+            .map(|version| (first_number + index, version))
+    })
 }
 
 /// A file-backed cache of LLM responses, stored as one JSON object per line.
@@ -76,40 +189,147 @@ impl ResponseCache {
             .chain_update(max_tokens.to_string());
         if let Some(document) = document {
             hasher.update("|");
-            hasher.update(hex(&Sha256::digest(document)));
+            hasher.update(sha256_hex(document));
         }
         hex(&hasher.finalize())
+    }
+
+    /// Returns the cache key of a node given its inputs and the run context,
+    /// with the parts recorded next to it in the cache file.
+    ///
+    /// The key is [`key`](Self::key) of the node ID, its formatted inputs, its
+    /// model, preamble and `max_tokens`, and the run's document. Every
+    /// executor that reads or writes the cache builds its keys here.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NodeError::ValidationError`] if one of the node's inputs is
+    /// missing from `inputs`.
+    pub fn key_for(
+        spec: &NodeSpec,
+        inputs: &HashMap<String, String>,
+        ctx: &RunContext,
+    ) -> Result<CacheKey, NodeError> {
+        let input = format_inputs(spec, inputs)?;
+        let document = ctx.document.as_deref();
+        let key = Self::key(
+            &spec.id,
+            &input,
+            &spec.agent.model,
+            &spec.agent.preamble,
+            spec.budget.max_tokens,
+            document,
+        );
+        let upstream = spec
+            .inputs
+            .iter()
+            .filter_map(|id| Some((id.to_owned(), sha256_hex(inputs.get(id)?))))
+            .collect();
+        Ok(CacheKey {
+            key,
+            node_id: spec.id.to_owned(),
+            components: KeyComponents {
+                input_hash: sha256_hex(&input),
+                preamble_hash: sha256_hex(&spec.agent.preamble),
+                document_hash: document.map(sha256_hex),
+                model: spec.agent.model.to_owned(),
+                max_tokens: spec.budget.max_tokens,
+            },
+            upstream,
+        })
     }
 
     /// Returns the latest response stored under `key`, or `None` on a miss.
     ///
     /// An unreadable file counts as a miss. Malformed lines, such as one cut
     /// short by a crash, are skipped.
-    pub async fn get(&self, key: &str) -> Option<String> {
-        let contents = tokio::fs::read(&self.path).await.ok()?;
-        contents
-            .rsplit(|&byte| byte == b'\n')
-            .filter_map(|line| serde_json::from_slice::<CacheEntry>(line).ok())
-            .find(|entry| entry.key == key)
-            .map(|entry| entry.response)
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReplayError::NewerVersion`] if any line of the file, before or
+    /// after the match, has a format version above [`FORMAT_VERSION`]: skipping
+    /// it would turn its response into a confusing miss.
+    pub async fn get(&self, key: &str) -> Result<Option<String>, ReplayError> {
+        let Ok(contents) = tokio::fs::read(&self.path).await else {
+            return Ok(None);
+        };
+        let lines: Vec<&[u8]> = contents.split(|&byte| byte == b'\n').collect();
+        for (index, line) in lines.iter().enumerate().rev() {
+            match CacheEntry::from_json_line(line) {
+                Ok(entry) if entry.key == key => {
+                    // The lines after this one were read in full above; the
+                    // earlier ones only need their version checked.
+                    if let Some((number, found)) = first_newer(&lines[..index], 1) {
+                        return Err(self.newer_version(number, found));
+                    }
+                    return Ok(Some(entry.response));
+                }
+                Ok(_) | Err(LineError::Malformed(_)) => {}
+                Err(LineError::Newer { found }) => {
+                    return Err(self.newer_version(index + 1, found));
+                }
+            }
+        }
+        Ok(None)
     }
 
-    /// Stores `response` under `key` by appending one line to the file.
+    /// Checks that every line of the file can be read by this dag-agent, so a
+    /// run can refuse to start before it appends to a file written by a newer
+    /// one.
     ///
-    /// `node_id` is recorded in the line for readers of the file; lookups only
-    /// use `key`.
+    /// A missing or unreadable file passes, as [`get`](Self::get) treats it as
+    /// a miss. Malformed lines are skipped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReplayError::NewerVersion`] for the first line with a format
+    /// version above [`FORMAT_VERSION`].
+    pub async fn check_version(&self) -> Result<(), ReplayError> {
+        let Ok(contents) = tokio::fs::read(&self.path).await else {
+            return Ok(());
+        };
+        let lines: Vec<&[u8]> = contents.split(|&byte| byte == b'\n').collect();
+        match first_newer(&lines, 1) {
+            Some((number, found)) => Err(self.newer_version(number, found)),
+            None => Ok(()),
+        }
+    }
+
+    fn newer_version(&self, line: usize, found: u32) -> ReplayError {
+        ReplayError::NewerVersion {
+            path: self.path.clone(),
+            line,
+            found,
+            supported: FORMAT_VERSION,
+        }
+    }
+
+    /// Stores `response` under `key` by appending one line to the file, in
+    /// format version [`FORMAT_VERSION`].
+    ///
+    /// The node ID, the key's parts and the upstream hashes are recorded in the
+    /// line for readers of the file; lookups only use the key itself.
     ///
     /// # Errors
     ///
     /// Returns [`ReplayError::IoError`] if the file or its parent directories
     /// cannot be written, or [`ReplayError::JsonError`] if the entry cannot be
     /// serialized.
-    pub async fn put(&self, key: &str, node_id: &str, response: &str) -> Result<(), ReplayError> {
+    pub async fn put(&self, key: CacheKey, response: &str) -> Result<(), ReplayError> {
+        let CacheKey {
+            key,
+            node_id,
+            components,
+            upstream,
+        } = key;
         let mut line = serde_json::to_vec(&CacheEntry {
-            key: key.to_owned(),
-            node_id: node_id.to_owned(),
+            version: FORMAT_VERSION,
+            key,
+            node_id,
             response: response.to_owned(),
             ts: Utc::now().to_rfc3339(),
+            components: Some(components),
+            upstream: Some(upstream),
         })?;
         line.push(b'\n');
 
@@ -131,6 +351,11 @@ impl ResponseCache {
         .map_err(std::io::Error::from)??;
         Ok(())
     }
+}
+
+/// Returns the SHA-256 of `text` in lowercase hexadecimal.
+fn sha256_hex(text: &str) -> String {
+    hex(&Sha256::digest(text))
 }
 
 /// Returns `bytes` in lowercase hexadecimal.
@@ -158,7 +383,8 @@ impl NodeExecutor for CachedExecutor {
     ///
     /// # Errors
     ///
-    /// - [`NodeError::ValidationError`] if an input is missing.
+    /// - [`NodeError::ValidationError`] if an input is missing, or the cache file
+    ///   has a line written by a newer dag-agent.
     /// - [`NodeError::ProviderError`] if the response cannot be stored.
     /// - Any error returned by the inner executor.
     async fn execute(
@@ -167,26 +393,116 @@ impl NodeExecutor for CachedExecutor {
         inputs: &HashMap<String, String>,
         ctx: &RunContext,
     ) -> Result<String, NodeError> {
-        let key = ResponseCache::key(
-            &spec.id,
-            &format_inputs(spec, inputs)?,
-            &spec.agent.model,
-            &spec.agent.preamble,
-            spec.budget.max_tokens,
-            ctx.document.as_deref(),
-        );
-        if let Some(cached) = self.cache.get(&key).await {
+        let key = ResponseCache::key_for(spec, inputs, ctx)?;
+        if let Some(cached) = self.cache.get(&key.key).await? {
             return Ok(cached);
         }
         let response = self.inner.execute(spec, inputs, ctx).await?;
-        self.cache.put(&key, &spec.id, &response).await?;
+        self.cache.put(key, &response).await?;
         Ok(response)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
+    use crate::config::{AgentSpec, NodeBudget};
+
+    /// Returns a key whose recorded parts are placeholders.
+    fn test_key(key: &str) -> CacheKey {
+        CacheKey {
+            key: key.to_owned(),
+            node_id: "node".to_owned(),
+            components: KeyComponents {
+                input_hash: "i".to_owned(),
+                preamble_hash: "p".to_owned(),
+                document_hash: None,
+                model: "m".to_owned(),
+                max_tokens: 1,
+            },
+            upstream: BTreeMap::new(),
+        }
+    }
+
+    fn sha256(text: &str) -> String {
+        sha256_hex(text)
+    }
+
+    proptest! {
+        #[test]
+        fn key_for_matches_key(
+            id in "[a-z]{1,8}",
+            upstream in proptest::collection::btree_map("[a-z]{1,6}", any::<String>(), 0..=3),
+            model in any::<String>(),
+            preamble in any::<String>(),
+            max_tokens in any::<u32>(),
+            document in proptest::option::of(any::<String>()),
+        ) {
+            let spec = NodeSpec {
+                id: id.clone(),
+                agent: AgentSpec { model: model.clone(), preamble: preamble.clone(), tools: vec![] },
+                inputs: upstream.keys().cloned().collect(),
+                budget: NodeBudget { max_tokens, ..NodeBudget::default() },
+            };
+            let inputs: HashMap<String, String> = upstream.clone().into_iter().collect();
+            let ctx = RunContext { document: document.clone() };
+
+            let built = ResponseCache::key_for(&spec, &inputs, &ctx)
+                .map_err(|error| TestCaseError::fail(error.to_string()))?;
+            let input = format_inputs(&spec, &inputs)
+                .map_err(|error| TestCaseError::fail(error.to_string()))?;
+            let key = ResponseCache::key(&id, &input, &model, &preamble, max_tokens, document.as_deref());
+            prop_assert_eq!(&built.key, &key);
+            prop_assert_eq!(&built.node_id, &id);
+            prop_assert_eq!(&built.components.input_hash, &sha256(&input));
+            prop_assert_eq!(&built.components.preamble_hash, &sha256(&preamble));
+            prop_assert_eq!(&built.components.document_hash, &document.as_deref().map(sha256));
+            prop_assert_eq!(&built.components.model, &model);
+            prop_assert_eq!(built.components.max_tokens, max_tokens);
+            let expected: BTreeMap<String, String> = upstream
+                .iter()
+                .map(|(id, text)| (id.clone(), sha256(text)))
+                .collect();
+            prop_assert_eq!(&built.upstream, &expected);
+        }
+    }
+
+    #[test]
+    fn key_for_reports_missing_input() {
+        let spec = NodeSpec {
+            id: "writer".into(),
+            agent: AgentSpec {
+                model: "m".into(),
+                preamble: "p".into(),
+                tools: vec![],
+            },
+            inputs: vec!["researcher".into()],
+            budget: NodeBudget::default(),
+        };
+        let result = ResponseCache::key_for(&spec, &HashMap::new(), &RunContext::default());
+        assert!(
+            matches!(result, Err(NodeError::ValidationError(_))),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn put_writes_version_and_components() -> Result<(), ReplayError> {
+        let (_dir, cache) = temp_cache()?;
+        let key = test_key("key");
+        let components = key.components.clone();
+        cache.put(key, "response").await?;
+        let contents = std::fs::read(&cache.path)?;
+        let line = contents.strip_suffix(b"\n").unwrap_or(&contents);
+        let entry = CacheEntry::from_json_line(line).map_err(std::io::Error::other)?;
+        assert_eq!(entry.version, FORMAT_VERSION);
+        assert_eq!(entry.node_id, "node");
+        assert_eq!(entry.components, Some(components));
+        assert_eq!(entry.upstream, Some(BTreeMap::new()));
+        Ok(())
+    }
 
     /// Returns a cache in a new temp dir, which is deleted when dropped.
     fn temp_cache() -> Result<(tempfile::TempDir, ResponseCache), ReplayError> {
@@ -238,7 +554,7 @@ mod tests {
     #[tokio::test]
     async fn get_on_empty_cache_misses() -> Result<(), ReplayError> {
         let (_dir, cache) = temp_cache()?;
-        assert_eq!(cache.get("key").await, None);
+        assert_eq!(cache.get("key").await?, None);
         Ok(())
     }
 
@@ -246,29 +562,29 @@ mod tests {
     async fn put_then_get_returns_response() -> Result<(), ReplayError> {
         let (_dir, cache) = temp_cache()?;
         let response = "line one\nline \"two\" — ü";
-        cache.put("key", "node", response).await?;
-        assert_eq!(cache.get("key").await.as_deref(), Some(response));
-        assert_eq!(cache.get("other").await, None);
+        cache.put(test_key("key"), response).await?;
+        assert_eq!(cache.get("key").await?.as_deref(), Some(response));
+        assert_eq!(cache.get("other").await?, None);
         Ok(())
     }
 
     #[tokio::test]
     async fn latest_put_wins() -> Result<(), ReplayError> {
         let (_dir, cache) = temp_cache()?;
-        cache.put("key", "node", "old").await?;
-        cache.put("key", "node", "new").await?;
-        assert_eq!(cache.get("key").await.as_deref(), Some("new"));
+        cache.put(test_key("key"), "old").await?;
+        cache.put(test_key("key"), "new").await?;
+        assert_eq!(cache.get("key").await?.as_deref(), Some("new"));
         Ok(())
     }
 
     #[tokio::test]
     async fn malformed_lines_are_skipped() -> Result<(), ReplayError> {
         let (_dir, cache) = temp_cache()?;
-        cache.put("key", "node", "response").await?;
+        cache.put(test_key("key"), "response").await?;
         let mut contents = std::fs::read(&cache.path)?;
         contents.extend(b"{\"key\":\"key\",\"resp\xff");
         std::fs::write(&cache.path, contents)?;
-        assert_eq!(cache.get("key").await.as_deref(), Some("response"));
+        assert_eq!(cache.get("key").await?.as_deref(), Some("response"));
         Ok(())
     }
 
@@ -277,11 +593,153 @@ mod tests {
         let (_dir, cache) = temp_cache()?;
         let keys: Vec<String> = (0..50).map(|i| i.to_string()).collect();
         let response = "x".repeat(10_000);
-        let puts = keys.iter().map(|key| cache.put(key, "node", &response));
+        let puts = keys.iter().map(|key| cache.put(test_key(key), &response));
         futures::future::try_join_all(puts).await?;
         for key in &keys {
-            assert_eq!(cache.get(key).await.as_ref(), Some(&response));
+            assert_eq!(cache.get(key).await?.as_ref(), Some(&response));
         }
+        Ok(())
+    }
+
+    const V0_LINE: &[u8] = br#"{"key":"k","node_id":"n","response":"r","ts":"t"}"#;
+    const V1_LINE: &[u8] = br#"{"version":1,"key":"k","node_id":"n","response":"r","ts":"t","components":{"input_hash":"i","preamble_hash":"p","document_hash":null,"model":"m","max_tokens":7},"upstream":{"a":"h"}}"#;
+
+    #[test]
+    fn from_json_line_reads_version_0() -> Result<(), LineError> {
+        let entry = CacheEntry::from_json_line(V0_LINE)?;
+        assert_eq!(entry.version, 0);
+        assert_eq!(entry.key, "k");
+        assert_eq!(entry.components, None);
+        assert_eq!(entry.upstream, None);
+        Ok(())
+    }
+
+    #[test]
+    fn from_json_line_reads_version_1() -> Result<(), LineError> {
+        let entry = CacheEntry::from_json_line(V1_LINE)?;
+        assert_eq!(entry.version, 1);
+        let Some(components) = entry.components else {
+            panic!("version 1 line read without components");
+        };
+        assert_eq!(components.input_hash, "i");
+        assert_eq!(components.document_hash, None);
+        assert_eq!(components.model, "m");
+        assert_eq!(components.max_tokens, 7);
+        let upstream = BTreeMap::from([("a".to_owned(), "h".to_owned())]);
+        assert_eq!(entry.upstream, Some(upstream));
+        Ok(())
+    }
+
+    #[test]
+    fn from_json_line_refuses_newer_version() {
+        let line = br#"{"version":2,"key":"k","node_id":"n","response":"r","ts":"t"}"#;
+        let result = CacheEntry::from_json_line(line);
+        assert!(
+            matches!(result, Err(LineError::Newer { found: 2 })),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn from_json_line_refuses_newer_version_with_broken_fields() {
+        // Version 2 may change a field's type; the line is still refused, not
+        // reported as malformed.
+        let line = br#"{"version":2,"key":["k"],"response":{"text":"r"}}"#;
+        let result = CacheEntry::from_json_line(line);
+        assert!(
+            matches!(result, Err(LineError::Newer { found: 2 })),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn from_json_line_reports_malformed_line() {
+        for line in [&b"{\"key\":\"k\""[..], b"", b"not json", br#"{"key":1}"#] {
+            let result = CacheEntry::from_json_line(line);
+            assert!(matches!(result, Err(LineError::Malformed(_))), "{result:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn get_refuses_newer_version() -> Result<(), ReplayError> {
+        let (_dir, cache) = temp_cache()?;
+        let newer_lines: [&[u8]; 2] = [
+            br#"{"version":2,"key":"other","node_id":"n","response":"r","ts":"t"}"#,
+            br#"{"version":2,"key":["k"],"response":{"text":"r"}}"#,
+        ];
+        for newer in newer_lines {
+            // The newer line comes before the matching entry, so a scan that
+            // stopped at the match would never see it.
+            let mut contents = Vec::from(V0_LINE);
+            contents.push(b'\n');
+            contents.extend(newer);
+            contents.push(b'\n');
+            contents.extend(V0_LINE);
+            contents.push(b'\n');
+            std::fs::write(&cache.path, &contents)?;
+            let result = cache.get("k").await;
+            let Err(error) = result else {
+                panic!("newer line was not refused: {result:?}");
+            };
+            assert!(
+                matches!(
+                    &error,
+                    ReplayError::NewerVersion {
+                        line: 2,
+                        found: 2,
+                        supported: FORMAT_VERSION,
+                        ..
+                    }
+                ),
+                "{error:?}"
+            );
+            let message = error.to_string();
+            for text in [
+                cache.path.display().to_string().as_str(),
+                "line 2",
+                "version 2",
+                "up to 1",
+                "upgrade dag-agent",
+            ] {
+                assert!(message.contains(text), "`{text}` not in: {message}");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn check_version_refuses_newer_line() -> Result<(), ReplayError> {
+        let (_dir, cache) = temp_cache()?;
+        // A missing file is not an error: a live run creates it.
+        cache.check_version().await?;
+
+        let newer = br#"{"version":2,"key":"k","node_id":"n","response":"r","ts":"t"}"#;
+        for position in 0..3 {
+            let mut lines = vec![V0_LINE, V1_LINE];
+            lines.insert(position, newer);
+            std::fs::write(&cache.path, lines.join(&b'\n'))?;
+            let result = cache.check_version().await;
+            let expected_line = position + 1;
+            assert!(
+                matches!(
+                    result,
+                    Err(ReplayError::NewerVersion { line, found: 2, .. }) if line == expected_line
+                ),
+                "{result:?}"
+            );
+        }
+
+        std::fs::write(&cache.path, [V0_LINE, b"{broken", V1_LINE].join(&b'\n'))?;
+        cache.check_version().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn get_ignores_unknown_fields() -> Result<(), ReplayError> {
+        let (_dir, cache) = temp_cache()?;
+        let line = br#"{"version":1,"key":"k","node_id":"n","response":"r","ts":"t","tools_hash":"x","components":{"input_hash":"i","preamble_hash":"p","document_hash":null,"model":"m","max_tokens":7,"extra":true},"upstream":{}}"#;
+        std::fs::write(&cache.path, line)?;
+        assert_eq!(cache.get("k").await?.as_deref(), Some("r"));
         Ok(())
     }
 
@@ -290,7 +748,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         // The path is a directory, so it cannot be opened for writing.
         let cache = ResponseCache::new(dir.path().to_path_buf());
-        let result = cache.put("key", "node", "response").await;
+        let result = cache.put(test_key("key"), "response").await;
         assert!(matches!(result, Err(ReplayError::IoError(_))), "{result:?}");
         Ok(())
     }

@@ -10,7 +10,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use crate::config::NodeSpec;
 use crate::engine::{self, EngineError, NodeError, NodeExecutor};
-use crate::nodes::{format_inputs, user_message};
+use crate::nodes::user_message;
 use crate::replay::{CachedExecutor, ResponseCache};
 use crate::state::RunContext;
 
@@ -30,13 +30,25 @@ pub(super) enum Progress {
 }
 
 /// Starts a run in a tokio task. Must be called from within a tokio runtime.
+///
+/// If `check` is given, the run only starts once every line of that cache file
+/// is known to be readable, so a live run never appends to a file written by a
+/// newer dag-agent.
 pub(super) fn spawn(
     nodes: Vec<NodeSpec>,
     executor: Box<dyn NodeExecutor>,
     ctx: Arc<RunContext>,
+    check: Option<ResponseCache>,
 ) -> UnboundedReceiver<Progress> {
     let (sender, receiver) = mpsc::unbounded_channel();
     tokio::spawn(async move {
+        if let Some(cache) = check {
+            if let Err(error) = cache.check_version().await {
+                // Sending only fails once the UI has closed.
+                let _ = sender.send(Progress::RunFinished(Err(describe(&error))));
+                return;
+            }
+        }
         let executor = ProgressExecutor {
             inner: executor,
             sender,
@@ -136,16 +148,9 @@ impl NodeExecutor for RecordingExecutor {
         inputs: &HashMap<String, String>,
         ctx: &RunContext,
     ) -> Result<String, NodeError> {
-        let key = ResponseCache::key(
-            &spec.id,
-            &format_inputs(spec, inputs)?,
-            &spec.agent.model,
-            &spec.agent.preamble,
-            spec.budget.max_tokens,
-            ctx.document.as_deref(),
-        );
+        let key = ResponseCache::key_for(spec, inputs, ctx)?;
         let response = self.inner.execute(spec, inputs, ctx).await?;
-        self.cache.put(&key, &spec.id, &response).await?;
+        self.cache.put(key, &response).await?;
         Ok(response)
     }
 }

@@ -23,6 +23,7 @@
 - src/state/ — typed state passed between nodes
 - src/replay/ — response cache, per-node JSONL logging, re-run
 - src/main.rs — CLI entry point
+- src/diff.rs — --diff (binary only): pairs cache entries by node ID and names why a node changed
 
 ## Conventions
 - All async tests use #[tokio::test] (NOT #[test])

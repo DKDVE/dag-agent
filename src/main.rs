@@ -1,6 +1,6 @@
 //! CLI entry point for dag-agent, a deterministic multi-agent DAG runtime.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::io::{self, Write};
@@ -10,8 +10,6 @@ use std::process::ExitCode;
 use anyhow::{ensure, Context};
 use chrono::Utc;
 use clap::{Parser, Subcommand};
-use serde::Deserialize;
-use similar::TextDiff;
 
 use dag_agent::config::{Dag, NodeSpec};
 use dag_agent::engine::{self, NodeOutput};
@@ -20,6 +18,8 @@ use dag_agent::planner::Planner;
 use dag_agent::replay::{CachedExecutor, ResponseCache};
 use dag_agent::state::RunContext;
 use dag_agent::ui::{self, UiOptions};
+
+mod diff;
 
 const API_KEY_VAR: &str = "FREELLMAPI_API_KEY";
 
@@ -102,8 +102,15 @@ async fn main() -> anyhow::Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     if let Some([old, new]) = cli.diff.as_deref() {
-        let (old, new) = (read_responses(old)?, read_responses(new)?);
-        let differs = write_diff(&mut io::stdout().lock(), &old, &new)
+        // Both files are read before anything is printed, so a refused or
+        // malformed file prints nothing on stdout.
+        let (old_run, new_run) = (diff::read_run(old)?, diff::read_run(new)?);
+        diff::write_notes(
+            &mut io::stderr().lock(),
+            &[(old, &old_run), (new, &new_run)],
+        )
+        .context("could not write to stderr")?;
+        let differs = diff::write_diff(&mut io::stdout().lock(), &old_run, &new_run)
             .context("could not write to stdout")?;
         return Ok(ExitCode::from(u8::from(differs)));
     }
@@ -220,79 +227,6 @@ fn write_plan(writer: &mut impl Write, layers: &[Vec<&NodeSpec>]) -> io::Result<
     writeln!(writer, "Parallelism: max {widest} {noun} per layer")?;
     let total: usize = layers.iter().map(Vec::len).sum();
     writeln!(writer, "Total nodes: {total}")
-}
-
-/// The fields of a cache file line that `--diff` compares.
-#[derive(Debug, Deserialize)]
-struct Response {
-    key: String,
-    node_id: String,
-    response: String,
-}
-
-/// Reads the responses in a cache file, in order of each key's first line.
-///
-/// If a key occurs more than once, the last line wins, as in `ResponseCache`.
-/// Unlike there, a malformed line is an error: skipping it could make files
-/// that differ look identical.
-fn read_responses(path: &Path) -> anyhow::Result<Vec<Response>> {
-    let text = fs::read_to_string(path)
-        .with_context(|| format!("could not read cache file `{}`", path.display()))?;
-    let mut responses: Vec<Response> = Vec::new();
-    let mut positions: HashMap<String, usize> = HashMap::new();
-    for (i, line) in text.lines().enumerate() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let response: Response = serde_json::from_str(line)
-            .with_context(|| format!("invalid cache entry at {}:{}", path.display(), i + 1))?;
-        if let Some(&position) = positions.get(&response.key) {
-            responses[position] = response;
-        } else {
-            positions.insert(response.key.clone(), responses.len());
-            responses.push(response);
-        }
-    }
-    Ok(responses)
-}
-
-/// Writes the differences between two runs and returns whether there are any.
-///
-/// Changed and removed entries come first, in the order of `old`, followed by
-/// added entries in the order of `new`.
-fn write_diff(writer: &mut impl Write, old: &[Response], new: &[Response]) -> io::Result<bool> {
-    let old_keys: HashSet<&str> = old.iter().map(|entry| entry.key.as_str()).collect();
-    let new_by_key: HashMap<&str, &Response> = new
-        .iter()
-        .map(|entry| (entry.key.as_str(), entry))
-        .collect();
-    let mut differs = false;
-
-    for before in old {
-        let Some(after) = new_by_key.get(before.key.as_str()) else {
-            writeln!(writer, "  removed: {}", before.node_id)?;
-            differs = true;
-            continue;
-        };
-        if before.response != after.response {
-            let diff = TextDiff::from_lines(&before.response, &after.response);
-            let old_header = format!("{} (run 1)", before.node_id);
-            let new_header = format!("{} (run 2)", after.node_id);
-            write!(
-                writer,
-                "{}",
-                diff.unified_diff().header(&old_header, &new_header)
-            )?;
-            differs = true;
-        }
-    }
-    for entry in new {
-        if !old_keys.contains(entry.key.as_str()) {
-            writeln!(writer, "+ added: {}", entry.node_id)?;
-            differs = true;
-        }
-    }
-    Ok(differs)
 }
 
 /// Returns `runs/<kind>_<UTC timestamp>.jsonl`.

@@ -62,6 +62,16 @@ What the code shows today:
 - No `[profile.release]`: the binary is 17 MB, or 14 MB after `strip`.
 - CI (`.github/workflows/dag-agent.yml`) only runs the replay diff, not tests, clippy or fmt.
 
+## 08 — Load the cache once (in-memory index)
+
+**Goal:** `ResponseCache` reads and checks its file once, then serves lookups from a `HashMap` and updates it on `put`, so lookups no longer re-read the file.
+
+What the code shows today:
+- `ResponseCache::get` (`src/replay/mod.rs:252`) reads the whole file on every lookup, parses lines from the end until it finds the key, then runs the version probe over every earlier line (AC9 of item 01), so each lookup costs time in proportion to the file's size.
+- Item 00 already named this as a risk: `get` re-reads and scans the whole file on every lookup, so replay time grows with cache size (`docs/specs/00-why-rust-benchmarks.md`, Risks).
+- Item 01's benchmark table (`docs/specs/01-per-node-input-hashing.md`, Benchmarks; Decision 01.15) measured `cache_lookup_1000/last` at 163 µs before and 768 µs after the version check, and `/first` at about 1.0 ms. The TUI appends every run to one cache file, so its lookups slow down as the file grows.
+- The index must keep today's rules: the last line of a key wins, a newer-format line anywhere in the file is refused (item 01, AC9), and concurrent `put`s from one layer must not interleave or be lost.
+
 ## 06 — `cargo publish` readiness
 
 **Goal:** `cargo install dag-agent` works, and the library API is deliberate.

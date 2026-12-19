@@ -36,11 +36,12 @@ Items are worked on in this order. The backlog, with evidence from the code, is 
 | # | Item | Spec | Status |
 |---|---|---|---|
 | 00 | Evidence for "why Rust" (benchmarks) | [00-why-rust-benchmarks.md](00-why-rust-benchmarks.md) | Done |
-| 01 | Per-node input hashing | [01-per-node-input-hashing.md](01-per-node-input-hashing.md) | Plan approved |
+| 01 | Per-node input hashing | [01-per-node-input-hashing.md](01-per-node-input-hashing.md) | Ready to merge |
 | 02 | Configurable provider, retries and backoff | [02-provider-config-retries.md](02-provider-config-retries.md) | Approved |
 | 03 | Multi-provider failover | [03-multi-provider-failover.md](03-multi-provider-failover.md) | Approved |
 | 04 | Iterative plan refinement | [04-iterative-plan-refinement.md](04-iterative-plan-refinement.md) | Approved |
 | 05 | Toolchain and build hygiene | [05-toolchain-build-hygiene.md](05-toolchain-build-hygiene.md) | Approved |
+| 08 | Load the cache once (in-memory index) | — | Not started |
 | 00b | README numbers (after 05) | [00-why-rust-benchmarks.md](00-why-rust-benchmarks.md) (AC5, second half; Decision 00.10) | Approved |
 | 06 | `cargo publish` readiness | [06-cargo-publish-readiness.md](06-cargo-publish-readiness.md) | Approved |
 | 07 | WASM sandbox for tools | [07-wasm-tool-sandbox.md](07-wasm-tool-sandbox.md) | Approved |
