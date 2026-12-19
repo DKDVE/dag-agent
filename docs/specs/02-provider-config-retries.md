@@ -1,6 +1,6 @@
 # 02 — Configurable provider, retries and backoff
 
-**Status:** Plan in review
+**Status:** Plan approved
 **Backlog item:** 02 · **Depends on:** none
 
 ## What
