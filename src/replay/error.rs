@@ -47,7 +47,7 @@ pub enum LineError {
     },
 
     /// The line is not a valid cache entry, such as one cut short by a crash.
-    #[error("malformed cache line: {0}")]
+    #[error("malformed cache line")]
     Malformed(#[source] serde_json::Error),
 }
 
