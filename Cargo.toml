@@ -41,3 +41,12 @@ tempfile = "3.27"
 [[bench]]
 name = "core"
 harness = false
+
+# Size-optimised release build (spec 05, Decision 05.7). The panic strategy
+# stays the default unwind: a panic in a spawned task must stay a `JoinError`
+# (Decision 05.3).
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true
+opt-level = "s"
