@@ -41,6 +41,8 @@ cd dag-agent
 cargo build --release
 ```
 
+`cargo build --release --no-default-features` builds without the terminal UI (the `tui` feature), so `ratatui`, `crossterm` and `ascii-dag` are not compiled and `--ui` is rejected. `/verify` checks that this build compiles; CI also lints and tests it with `cargo clippy --no-default-features --all-targets -- -D warnings` and `cargo test --no-default-features`.
+
 ### Define a Pipeline
 
 This is the included `pipeline.toml`:
