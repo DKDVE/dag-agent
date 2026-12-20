@@ -1,6 +1,6 @@
 # 06 — `cargo publish` readiness
 
-**Status:** Ready to merge
+**Status:** Done
 **Backlog item:** 06 · **Depends on:** 01 (`ResponseCache::key_for`), 02, 03, 05
 
 ## What
