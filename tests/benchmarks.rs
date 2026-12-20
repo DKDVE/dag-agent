@@ -1,5 +1,6 @@
 //! Checks that the standard-library Python baseline of the benchmarks does the
-//! same work as dag-agent: identical stdout in both measured modes (spec 00, AC2).
+//! same work as dag-agent: identical stdout in both measured modes (spec 00, AC2),
+//! and that `README.md` keeps the parts of its reference numbers (spec 00, AC5).
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -80,4 +81,62 @@ fn minimal_baseline_matches_dag_agent() {
     let replayed = std::fs::read_to_string(&cache).unwrap();
     let original = std::fs::read_to_string(root.join("ci/baseline.jsonl")).unwrap();
     assert_eq!(replayed, original, "a replay appended to the cache");
+}
+
+/// Returns the README's `## Performance` section, up to the next `## ` heading.
+fn performance_section(readme: &str) -> &str {
+    let start = readme
+        .find("\n## Performance\n")
+        .expect("README.md has a `## Performance` section")
+        + 1;
+    let rest = &readme[start..];
+    let end = rest[1..].find("\n## ").map_or(rest.len(), |i| i + 2);
+    &rest[..end]
+}
+
+#[test]
+fn readme_has_reference_numbers() {
+    let readme = std::fs::read_to_string(Path::new(ROOT).join("README.md")).unwrap();
+    let section = performance_section(&readme);
+
+    assert!(
+        section.contains("python3 bench/compare.py --binary target/release/dag-agent"),
+        "the Performance section names the command that produced the table"
+    );
+
+    let row = section
+        .lines()
+        .find(|line| {
+            line.starts_with("| Start-up time (fresh process, warm file cache), `--replay`")
+        })
+        .expect("the Performance section has the `--replay` start-up row");
+    let cells: Vec<&str> = row.trim_matches('|').split('|').map(str::trim).collect();
+    assert_eq!(cells.len(), 4, "metric plus three implementations: {row}");
+    for cell in &cells[1..] {
+        let number = cell
+            .strip_suffix(" ms")
+            .unwrap_or_else(|| panic!("`{cell}` ends in ` ms`"));
+        assert!(
+            number.starts_with(|c: char| c.is_ascii_digit())
+                && number
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || c == ',' || c == '.'),
+            "`{cell}` is a number of milliseconds"
+        );
+    }
+
+    assert!(
+        section.lines().any(|line| line.starts_with("- CPU:")),
+        "the Performance section names the runner's CPU"
+    );
+    assert!(
+        section.lines().any(|line| line.starts_with("- Memory:")),
+        "the Performance section names the runner's memory"
+    );
+    assert!(
+        section
+            .lines()
+            .any(|line| line.contains("network-bound") && line.contains("Rust does not change")),
+        "the Performance section says live LLM latency is network-bound"
+    );
 }
