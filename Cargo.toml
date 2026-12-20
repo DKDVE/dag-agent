@@ -2,27 +2,28 @@
 name = "dag-agent"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.97.1"
 license = "MIT"
 # Benchmark baselines are for this repository only, not the published crate.
 exclude = ["/bench/"]
 
 [dependencies]
 rig = "0.47"
-tokio = { version = "1", features = ["full"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+tokio = { version = "1.54", features = ["full"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 toml = "0.8"
-anyhow = "1"
-thiserror = "2"
+anyhow = "1.0"
+thiserror = "2.0"
 async-trait = "0.1"
 futures = "0.3"
 sha2 = "0.11"
 chrono = { version = "0.4", default-features = false, features = ["now"] }
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4.6", features = ["derive"] }
 ratatui = "0.30"
 crossterm = "0.29"
 ascii-dag = "0.8"
-similar = "2"
+similar = "2.7"
 # Both already built for rig-core; direct use adds no crate.
 fastrand = "2.5"
 httpdate = "1.0"
@@ -31,7 +32,7 @@ httpdate = "1.0"
 toml_edit = { version = "0.22", default-features = false, features = ["parse", "display"] }
 
 [dev-dependencies]
-proptest = "1"
+proptest = "1.12"
 # Paused-clock tests; `full` does not include `test-util`.
 tokio = { version = "1.54", features = ["test-util"] }
 criterion = "0.5"
