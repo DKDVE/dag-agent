@@ -211,7 +211,7 @@ No dependency is added to `[dependencies]`, so the shipped binary is unchanged. 
 
 ### 00b — README numbers (plan)
 
-**Status (index row 00b):** Plan in review. The `**Status:**` line at the top of this spec belongs to item 00, which is `Done`, and does not change. Row 00b's status lives in the index of `docs/specs/README.md` (Decision 00.10) and is repeated here.
+**Status (index row 00b):** In progress. The `**Status:**` line at the top of this spec belongs to item 00, which is `Done`, and does not change. Row 00b's status lives in the index of `docs/specs/README.md` (Decision 00.10) and is repeated here.
 
 Scope: AC5, second half only. After item 05 is `Done` (met, and item 08 is `Done` too), `README.md` gets a results table from the reference machine, the command that produced it, the CPU and memory of the runner, and a sentence stating that live LLM latency is network-bound and not improved by Rust. No code in `src/`, no new dependency, no CI change.
 
@@ -269,3 +269,11 @@ No dependency and no code in the binary changes, so the shipped binary should no
 2. Add `tests/benchmarks.rs::readme_has_reference_numbers`; run it and see it fail; add the `## Performance` section to `README.md`; run it and see it pass. Commit `docs(readme): add reference benchmark numbers`.
 3. Measure the stripped binary again; record both numbers. Update AC5's "Proven by" and the pointer under `## Pre-05 baseline`. Commit `docs(specs): record item 00b numbers`.
 4. `/verify`, rust-reviewer on `git diff master...HEAD` (or `git diff docs/00b-plan...HEAD` if step 1 branched from the unmerged plan branch); set row 00b to `Ready to merge` here and in the index. Commit `docs(specs): item 00b ready to merge`.
+
+#### Measurements
+
+Stripped release binary, `cargo build --release --locked` then `strip -o`, on the same local machine (WSL2, Linux 6.6.87.2), `rustc 1.100.1 (20ddd0171 2026-11-25)`:
+
+- Before (commit `5ff3eff`, `master`): 7,839,208 B.
+
+Reference run used for the README (Design 1): <https://github.com/DKDVE/dag-agent/actions/runs/50645472159/attempts/2#summary-156284251182>, `release` job of pull request #17, merge commit `78c9d34` (fa6a29e into fc3c440). The commit was no longer fetchable (`pull/17/merge` is gone after the merge), so the check used its tree: GitHub's API gives tree `e842de5` for `78c9d34`, the same tree as `git merge-tree --write-tree fc3c440 fa6a29e` and as `c35a99d` on `master`; `git diff --exit-code e842de5 HEAD -- src Cargo.toml Cargo.lock pipeline.toml ci bench` exits 0. Stability table: largest difference 3.2 %, all within 10 %. Stripped-binary row 7,840,736 B equals the size step's `stripped release binary: 7840736 bytes`.
