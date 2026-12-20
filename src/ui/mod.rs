@@ -21,11 +21,11 @@ use ratatui::{DefaultTerminal, Terminal};
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
-use crate::config::{ConfigError, Dag};
-use crate::engine::{self, NodeExecutor};
-use crate::nodes::{ProviderSet, RetryEvent, RetryObserver, RigNodeExecutor};
-use crate::replay::ResponseCache;
-use crate::state::RunContext;
+use dag_agent::config::{ConfigError, Dag};
+use dag_agent::engine::{self, NodeExecutor};
+use dag_agent::nodes::{ProviderSet, RetryEvent, RetryObserver, RigNodeExecutor};
+use dag_agent::replay::ResponseCache;
+use dag_agent::state::RunContext;
 use runner::Progress;
 
 pub use error::UiError;
@@ -125,13 +125,25 @@ where
     Ok(())
 }
 
+/// The part of a [`RetryEvent`] the UI shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetryNotice {
+    /// ID of the node being retried.
+    pub node_id: String,
+    /// Number of the attempt about to start: 2 for the first retry.
+    pub attempt: u32,
+}
+
 /// Forwards each retry to the UI.
-struct ChannelRetries(UnboundedSender<RetryEvent>);
+struct ChannelRetries(UnboundedSender<RetryNotice>);
 
 impl RetryObserver for ChannelRetries {
     fn on_retry(&self, event: &RetryEvent) {
         // Sending only fails once the UI has closed.
-        let _ = self.0.send(event.clone());
+        let _ = self.0.send(RetryNotice {
+            node_id: event.node_id.clone(),
+            attempt: event.attempt,
+        });
     }
 }
 
@@ -186,7 +198,7 @@ pub struct App {
     /// Reports from the run in progress.
     progress: Option<UnboundedReceiver<Progress>>,
     /// Retries reported by the live executor.
-    retry_events: Option<UnboundedReceiver<RetryEvent>>,
+    retry_events: Option<UnboundedReceiver<RetryNotice>>,
     notice: Option<Notice>,
     /// Feedback shown in the status bar.
     message: String,
@@ -233,28 +245,26 @@ impl App {
 
     /// Shows the retries reported on `events` on their nodes: the receiving
     /// end of a channel fed by the live executor's
-    /// [`RetryObserver`](crate::nodes::RetryObserver).
-    pub fn with_retry_events(mut self, events: UnboundedReceiver<RetryEvent>) -> Self {
+    /// [`RetryObserver`].
+    pub fn with_retry_events(mut self, events: UnboundedReceiver<RetryNotice>) -> Self {
         self.retry_events = Some(events);
         self
     }
 
     /// Returns what the UI is currently doing.
+    #[cfg(test)]
     pub fn mode(&self) -> Mode {
         self.mode
     }
 
     /// Returns the successful runs so far, oldest first.
+    #[cfg(test)]
     pub fn runs(&self) -> &[RunResult] {
         &self.runs
     }
 
-    /// Returns the nodes of the current or latest run, in declaration order.
-    pub fn nodes(&self) -> &[NodeRun] {
-        &self.nodes
-    }
-
     /// Returns whether the user has asked to quit.
+    #[cfg(test)]
     pub fn should_quit(&self) -> bool {
         self.should_quit
     }
@@ -505,8 +515,8 @@ fn pending_nodes(dag: &Dag) -> Vec<NodeRun> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::NodeError;
-    use crate::nodes::MockNodeExecutor;
+    use dag_agent::engine::NodeError;
+    use dag_agent::nodes::MockNodeExecutor;
 
     const PIPELINE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/pipeline.toml");
 
@@ -664,14 +674,10 @@ mod tests {
         Ok(())
     }
 
-    fn retry(node_id: &str, attempt: u32) -> RetryEvent {
-        RetryEvent {
+    fn retry(node_id: &str, attempt: u32) -> RetryNotice {
+        RetryNotice {
             node_id: node_id.into(),
-            provider: "default".into(),
             attempt,
-            max_attempts: 3,
-            reason: "HTTP 503".into(),
-            wait: Duration::from_millis(400),
         }
     }
 
@@ -710,7 +716,7 @@ mod tests {
 
     #[test]
     fn served_by_is_shown() -> Result<(), UiError> {
-        use crate::engine::{NodeResponse, ServedBy};
+        use dag_agent::engine::{NodeResponse, ServedBy};
         let (_dir, mut app) = app()?;
         app.mode = Mode::Running;
         for (node_id, fallback) in [("researcher", true), ("writer", false)] {
@@ -826,3 +832,8 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod app_tests;
+#[cfg(test)]
+mod hashing_tests;

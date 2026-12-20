@@ -18,10 +18,6 @@ use clap::CommandFactory;
 use clap::{Args, Parser, Subcommand};
 use sha2::{Digest, Sha256};
 
-use crate::planner::{
-    InvalidAttempt, PlanError, PlanRequest, Planner, RefineInput, DEFAULT_MAX_REPAIRS, MAX_NODES,
-    MAX_REPAIRS,
-};
 use dag_agent::config::{Dag, NodeSpec};
 use dag_agent::engine::{self, NodeError, NodeExecutor, NodeOutput, NodeResponse};
 use dag_agent::nodes::{
@@ -30,11 +26,18 @@ use dag_agent::nodes::{
 };
 use dag_agent::replay::{CachedExecutor, ResponseCache};
 use dag_agent::state::RunContext;
+
+use crate::planner::{
+    InvalidAttempt, PlanError, PlanRequest, Planner, RefineInput, DEFAULT_MAX_REPAIRS, MAX_NODES,
+    MAX_REPAIRS,
+};
 #[cfg(feature = "tui")]
-use dag_agent::ui::{self, UiOptions};
+use crate::ui::UiOptions;
 
 mod diff;
 mod planner;
+#[cfg(feature = "tui")]
+mod ui;
 
 /// Runs a pipeline of LLM agents described by a TOML file.
 #[derive(Debug, Parser)]

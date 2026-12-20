@@ -60,11 +60,17 @@
 //! ```compile_fail
 //! use dag_agent::planner;
 //! ```
+//!
+//! So is the terminal UI (`dag-agent --ui`):
+//!
+//! ```compile_fail
+//! use dag_agent::ui;
+//! ```
+
+#![warn(missing_docs)]
 
 pub mod config;
 pub mod engine;
 pub mod nodes;
 pub mod replay;
 pub mod state;
-#[cfg(feature = "tui")]
-pub mod ui;

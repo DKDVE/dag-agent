@@ -41,13 +41,8 @@ tempfile = "3.27"
 
 [features]
 default = ["tui"]
-# The interactive terminal UI (`--ui`) and `dag_agent::ui`.
+# The interactive terminal UI (`--ui`).
 tui = ["dep:ratatui", "dep:crossterm", "dep:ascii-dag"]
-
-# Drives the terminal UI, so it needs the `tui` feature.
-[[test]]
-name = "ui"
-required-features = ["tui"]
 
 [[bench]]
 name = "core"
