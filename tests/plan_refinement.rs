@@ -1040,3 +1040,74 @@ async fn refine_cache_flag_overrides_path() {
     assert_eq!(cache_lines(&dir.path().join("my.jsonl")).len(), 1);
     assert!(!dir.path().join("runs").exists());
 }
+
+// ---------------------------------------------------------------------------
+// AC11: a recorded session with a parse error
+// ---------------------------------------------------------------------------
+
+/// Goal of the committed fixture session.
+const FIXTURE_GOAL: &str = "Write a haiku about caching";
+
+fn fixture_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/plan_parse_error.jsonl")
+}
+
+/// Records `tests/fixtures/plan_parse_error.jsonl`: a session whose first
+/// answer has a TOML syntax error and whose second is valid. Re-run only
+/// when a deliberate change to the prompt, the `task` text or the inputs
+/// changes the keys, never to make a failing test pass:
+/// `cargo test --test plan_refinement record_parse_error_fixture -- --ignored`
+#[tokio::test]
+#[ignore = "records the committed fixture"]
+async fn record_parse_error_fixture() {
+    let dir = tempfile::tempdir().unwrap();
+    let bad = "[[nodes]]\nid = \"poet\"\nmodel = openai:auto\npreamble = \"Write a haiku about caching.\"\n";
+    let good = "[[nodes]]\nid = \"poet\"\nmodel = \"openai:auto\"\npreamble = \"Write a haiku about caching.\"\ninputs = []\n";
+    let mock = MockServer::start(vec![Reply::ok(bad), Reply::ok(good)]).await;
+    let run = live(
+        dir.path(),
+        &mock,
+        &[
+            "plan",
+            FIXTURE_GOAL,
+            "--dry-run",
+            "--cache",
+            "fixture.jsonl",
+        ],
+    )
+    .await;
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(mock.count(), 2);
+    std::fs::create_dir_all(fixture_path().parent().unwrap()).unwrap();
+    std::fs::copy(dir.path().join("fixture.jsonl"), fixture_path()).unwrap();
+}
+
+/// Fails if a `toml` update rewords its parse errors, since attempt 2's key
+/// contains attempt 1's error text.
+#[tokio::test]
+async fn parse_error_session_fixture_replays() {
+    let dir = tempfile::tempdir().unwrap();
+    let copy = dir.path().join("session.jsonl");
+    std::fs::copy(fixture_path(), &copy).unwrap();
+    let before = std::fs::read(&copy).unwrap();
+    let lines = cache_lines(&copy);
+    assert_eq!(lines.len(), 2);
+    let last = lines[1]["response"].as_str().unwrap();
+
+    let run = dag_agent(
+        dir.path(),
+        &[
+            "plan",
+            FIXTURE_GOAL,
+            "--dry-run",
+            "--cache",
+            "session.jsonl",
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(run.stdout, format!("{}\n", last.trim()));
+    assert!(run.stderr.contains("attempt 1 failed validation: failed to parse config file `<generated>`: TOML parse error at line 3, column 9"), "{}", run.stderr);
+    assert_eq!(std::fs::read(&copy).unwrap(), before);
+}
