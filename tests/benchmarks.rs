@@ -118,7 +118,9 @@ fn readme_has_reference_numbers() {
             .unwrap_or_else(|| panic!("`{cell}` ends in ` ms`"));
         assert!(
             number.starts_with(|c: char| c.is_ascii_digit())
-                && number.chars().all(|c| c.is_ascii_digit() || c == ',' || c == '.'),
+                && number
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || c == ',' || c == '.'),
             "`{cell}` is a number of milliseconds"
         );
     }
