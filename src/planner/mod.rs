@@ -9,11 +9,29 @@ use crate::config::{AgentSpec, ConfigError, Dag, NodeBudget, NodeSpec};
 use crate::engine::{NodeError, NodeExecutor};
 use crate::state::RunContext;
 
-/// Name of the planner's only input, which heads the goal in the user message.
+pub use error::PlanError;
+
+/// Name of the input that holds the goal, which heads it in the user message.
 const GOAL_INPUT: &str = "goal";
 
+/// Name of the last input of a repair attempt: what the model is asked to do.
+const TASK_INPUT: &str = "task";
+
 /// Largest pipeline accepted. The prompt asks for fewer nodes than this.
-const MAX_NODES: usize = 7;
+pub const MAX_NODES: usize = 7;
+
+/// Repairs after the first try when `--max-repairs` is not given.
+pub const DEFAULT_MAX_REPAIRS: u8 = 3;
+
+/// Largest `--max-repairs` the CLI accepts.
+pub const MAX_REPAIRS: u8 = 10;
+
+/// Most characters of a validation error sent back to the model.
+const MAX_FEEDBACK_CHARS: usize = 1000;
+
+/// What a repair attempt asks for, after the failed answers and their errors.
+const REPAIR_TASK: &str = "Each answer above failed validation with the error that follows it. \
+Reply with a corrected pipeline.toml that meets every rule, and nothing else.";
 
 const SYSTEM_PROMPT: &str = r#"You are a DAG planner. Given a goal, respond with ONLY a valid pipeline.toml (no markdown fences, no explanation).
 
@@ -44,6 +62,49 @@ preamble = "You are a technical writer. Turn the research into a 500-word articl
 inputs = ["researcher"]
 "#;
 
+/// What the planner is asked for.
+#[derive(Debug, Clone, Copy)]
+pub enum PlanRequest<'a> {
+    /// A new pipeline for a goal.
+    Goal(&'a str),
+}
+
+/// A validated pipeline and how it was reached.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plan {
+    /// The pipeline's TOML: the text extracted from the reply. Ends in
+    /// exactly one newline.
+    pub toml: String,
+    /// The pipeline parsed from `toml`.
+    pub dag: Dag,
+    /// Model calls made, cache hits included; 1 if no repair was needed.
+    pub attempts: u32,
+}
+
+/// One attempt whose answer failed validation, passed to the caller's
+/// observer before the next attempt starts.
+#[derive(Debug)]
+pub struct InvalidAttempt<'a> {
+    /// 1-based number of the attempt.
+    pub attempt: u32,
+    /// Why its answer was rejected.
+    pub error: &'a ConfigError,
+}
+
+impl InvalidAttempt<'_> {
+    /// The text sent back to the model for this error: its message and the
+    /// messages of its sources, cut to 1,000 characters.
+    pub fn feedback(&self) -> String {
+        feedback(self.error)
+    }
+}
+
+/// An answer that failed validation, and the text sent back for it.
+struct Rejected {
+    answer: String,
+    error: String,
+}
+
 /// Turns natural-language goals into pipelines with the help of an LLM.
 pub struct Planner {
     executor: Box<dyn NodeExecutor>,
@@ -71,28 +132,81 @@ impl Planner {
     /// Returns [`NodeError::ValidationError`] if `goal` is blank, or any error
     /// of the executor.
     pub async fn generate_dag(&self, goal: &str) -> Result<String, NodeError> {
-        let goal = goal.trim();
-        if goal.is_empty() {
+        if goal.trim().is_empty() {
             return Err(NodeError::ValidationError("the goal is empty".into()));
         }
-        let spec = NodeSpec {
-            id: Self::NODE_ID.into(),
-            agent: AgentSpec {
-                model: "openai:auto".into(),
-                preamble: SYSTEM_PROMPT.into(),
-                tools: vec![],
-                providers: vec![],
-                model_overrides: BTreeMap::new(),
-            },
-            inputs: vec![GOAL_INPUT.into()],
-            budget: NodeBudget::default(),
-        };
-        let inputs = HashMap::from([(GOAL_INPUT.to_owned(), goal.to_owned())]);
+        let (spec, inputs) = attempt(&PlanRequest::Goal(goal), &[]);
         let response = self
             .executor
             .execute(&spec, &inputs, &RunContext::default())
             .await?;
         Ok(extract_toml(&response.output))
+    }
+
+    /// Asks the LLM for a pipeline and repairs invalid answers.
+    ///
+    /// Each attempt is one call to the executor. An answer that fails
+    /// validation is reported to `on_invalid` and sent back to the model,
+    /// with its error, in the next attempt's input; every earlier answer and
+    /// error is sent too. So at most `u32::from(max_repairs) + 1` calls are
+    /// made. The input of each attempt depends only on the request and the
+    /// earlier answers, so a cache that holds those answers replays the
+    /// whole session.
+    ///
+    /// # Errors
+    ///
+    /// - [`PlanError::Empty`] if the goal is blank, before any call.
+    /// - [`PlanError::Executor`] as soon as an attempt's call fails; no
+    ///   further call is made.
+    /// - [`PlanError::Invalid`] if the answer of the last allowed attempt is
+    ///   still invalid.
+    pub async fn plan(
+        &self,
+        request: &PlanRequest<'_>,
+        max_repairs: u8,
+        on_invalid: &mut (dyn FnMut(&InvalidAttempt<'_>) + Send),
+    ) -> Result<Plan, PlanError> {
+        request.check_not_blank()?;
+        let last = u32::from(max_repairs) + 1;
+        let mut rejected = Vec::new();
+        let mut number = 1;
+        loop {
+            let (spec, inputs) = attempt(request, &rejected);
+            let response = self
+                .executor
+                .execute(&spec, &inputs, &RunContext::default())
+                .await
+                .map_err(|source| PlanError::Executor {
+                    attempt: number,
+                    source,
+                })?;
+            let answer = extract_toml(&response.output);
+            let error = match request.check(&answer) {
+                Ok(dag) => {
+                    return Ok(Plan {
+                        toml: answer,
+                        dag,
+                        attempts: number,
+                    })
+                }
+                Err(error) => error,
+            };
+            on_invalid(&InvalidAttempt {
+                attempt: number,
+                error: &error,
+            });
+            if number == last {
+                return Err(PlanError::Invalid {
+                    attempts: number,
+                    source: error,
+                });
+            }
+            rejected.push(Rejected {
+                answer,
+                error: feedback(&error),
+            });
+            number += 1;
+        }
     }
 
     /// Parses generated TOML and applies the same checks as [`Dag::from_toml`].
@@ -131,6 +245,87 @@ impl Planner {
     }
 }
 
+impl PlanRequest<'_> {
+    /// Fails if the goal is blank.
+    fn check_not_blank(&self) -> Result<(), PlanError> {
+        match self {
+            Self::Goal(goal) if goal.trim().is_empty() => Err(PlanError::Empty { what: "goal" }),
+            Self::Goal(_) => Ok(()),
+        }
+    }
+
+    /// Validates an answer to this request.
+    fn check(&self, answer: &str) -> Result<Dag, ConfigError> {
+        match self {
+            Self::Goal(_) => Planner::validate(answer),
+        }
+    }
+}
+
+/// Builds the spec and inputs of the attempt that follows the `rejected`
+/// answers.
+///
+/// The first attempt for a goal is the planner's original call, so its cache
+/// key has not changed. A repair adds `answer_<k>` and `error_<k>` for each
+/// earlier attempt, then the `task`.
+fn attempt(
+    request: &PlanRequest<'_>,
+    rejected: &[Rejected],
+) -> (NodeSpec, HashMap<String, String>) {
+    let (preamble, mut inputs) = match request {
+        PlanRequest::Goal(goal) => (
+            SYSTEM_PROMPT.to_owned(),
+            vec![(GOAL_INPUT.to_owned(), goal.trim().to_owned())],
+        ),
+    };
+    for (k, Rejected { answer, error }) in (1..).zip(rejected) {
+        inputs.push((format!("answer_{k}"), answer.to_owned()));
+        inputs.push((format!("error_{k}"), error.to_owned()));
+    }
+    if !rejected.is_empty() {
+        inputs.push((TASK_INPUT.to_owned(), REPAIR_TASK.to_owned()));
+    }
+    let spec = NodeSpec {
+        id: Planner::NODE_ID.into(),
+        agent: AgentSpec {
+            model: "openai:auto".into(),
+            preamble,
+            tools: vec![],
+            providers: vec![],
+            model_overrides: BTreeMap::new(),
+        },
+        inputs: inputs.iter().map(|(name, _)| name.to_owned()).collect(),
+        budget: NodeBudget::default(),
+    };
+    (spec, inputs.into_iter().collect())
+}
+
+/// The text sent back to the model for `error`: its message, then the
+/// message of each of its sources after `": "`, cut to its first 1,000
+/// characters.
+///
+/// For a parse error this includes the `toml` crate's line, column and
+/// snippet. No path but the fixed `<generated>` appears, so the text is the
+/// same on every machine.
+pub(crate) fn feedback(error: &ConfigError) -> String {
+    let mut text = error.to_string();
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    truncate_chars(&text, MAX_FEEDBACK_CHARS).to_owned()
+}
+
+/// The first `max` characters of `text`, cut on a character boundary.
+fn truncate_chars(text: &str, max: usize) -> &str {
+    match text.char_indices().nth(max) {
+        Some((end, _)) => &text[..end],
+        None => text,
+    }
+}
+
 /// Returns the TOML in an LLM response, ending in a single newline.
 ///
 /// If the response is not TOML as it stands, this is the text between the first
@@ -159,7 +354,93 @@ fn extract_toml(response: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+    use sha2::{Digest, Sha256};
+
     use super::*;
+    use crate::replay::ResponseCache;
+
+    fn sha256_hex(text: &str) -> String {
+        Sha256::digest(text)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    /// Both literals were computed from `src/planner.rs` at `a024059`, before
+    /// the repair loop existed, so old caches still answer attempt 1.
+    #[test]
+    fn first_attempt_key_is_unchanged() {
+        assert_eq!(
+            sha256_hex(SYSTEM_PROMPT),
+            "586b627d9d6464dc17400567b6e1fcf400aa35c90e53c93c464ece8b2e8d3348"
+        );
+        let goal = "Summarize a research paper and write a blog post";
+        let (spec, inputs) = attempt(&PlanRequest::Goal(goal), &[]);
+        let key = ResponseCache::key_for(&spec, &inputs, &RunContext::default())
+            .map(|key| key.key)
+            .unwrap_or_default();
+        assert_eq!(
+            key,
+            "e9d9d3fe7274493200c5363ae4ccf386dfc1dddc0169e8e71b4825701ce275ce"
+        );
+    }
+
+    /// A parse error whose snippet holds `chars` copies of a 3-byte character.
+    fn long_parse_error(chars: usize) -> ConfigError {
+        let answer = format!(
+            "[[nodes]]\nid = \"a\"\npreamble = \"{}\" x\n",
+            "€".repeat(chars)
+        );
+        match Planner::validate(&answer) {
+            Err(error) => error,
+            Ok(dag) => panic!("{dag:?} parsed"),
+        }
+    }
+
+    fn full_text(error: &ConfigError) -> String {
+        let mut text = error.to_string();
+        let mut source = std::error::Error::source(error);
+        while let Some(cause) = source {
+            text = format!("{text}: {cause}");
+            source = cause.source();
+        }
+        text
+    }
+
+    #[test]
+    fn feedback_cuts_on_a_char_boundary() {
+        let error = long_parse_error(2000);
+        let full = full_text(&error);
+        assert!(full.chars().count() > MAX_FEEDBACK_CHARS, "{full}");
+        let cut = feedback(&error);
+        assert_eq!(cut.chars().count(), MAX_FEEDBACK_CHARS);
+        assert!(full.starts_with(&cut));
+        assert!(cut.ends_with('€'), "{cut}");
+    }
+
+    #[test]
+    fn short_feedback_is_whole() {
+        let error = long_parse_error(1);
+        assert_eq!(feedback(&error), full_text(&error));
+        assert!(
+            feedback(&error).contains("line 3, column"),
+            "{}",
+            feedback(&error)
+        );
+    }
+
+    proptest! {
+        #[test]
+        fn feedback_is_a_char_prefix(text in ".{0,1200}") {
+            let cut = truncate_chars(&text, MAX_FEEDBACK_CHARS);
+            prop_assert!(cut.chars().count() <= MAX_FEEDBACK_CHARS);
+            prop_assert!(text.starts_with(cut));
+            if text.chars().count() <= MAX_FEEDBACK_CHARS {
+                prop_assert_eq!(cut, text.as_str());
+            }
+        }
+    }
 
     #[test]
     fn generated_provider_is_refused() {
