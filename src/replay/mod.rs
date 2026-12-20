@@ -494,6 +494,13 @@ impl ResponseCache {
                 .create(true)
                 .append(true)
                 .open(path)?;
+            // The run's state lock is held from the last-byte check through
+            // the write and the index update, so concurrent `put`s of this
+            // process (nodes of one layer) cannot see each other's line half
+            // written and add a spurious newline (Decision B4). The lock is
+            // only taken inside this blocking task, never across an `.await`.
+            // Appenders in other processes can still race; that is a non-goal.
+            let mut state = lock_state(&run)?;
             if ends_mid_line(&mut file)? {
                 line.insert(0, b'\n');
             }
@@ -504,7 +511,6 @@ impl ResponseCache {
             // Indexed in the same task as the write, so a node cancelled after
             // the write started still has its line indexed exactly when the
             // file holds it.
-            let mut state = lock_state(&run)?;
             index::insert_latest(&mut state.index, index_key, Pos { offset, len });
             state.wrote = true;
             Ok::<_, ReplayError>(())
