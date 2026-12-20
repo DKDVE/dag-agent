@@ -89,6 +89,17 @@ pub enum ConfigError {
         section: &'static str,
     },
 
+    /// A refined pipeline sets a provider setting, which is kept from the
+    /// file being refined.
+    #[error(
+        "a refined pipeline may not set {section}; the original file's provider settings are kept"
+    )]
+    ProviderInRefinement {
+        /// The setting: `[provider]`, `[providers.<name>]` or
+        /// `default_provider`.
+        section: &'static str,
+    },
+
     /// The file has both the `[provider]` shorthand and `[providers.<name>]`
     /// tables.
     #[error("use either [provider] or [providers.<name>], not both")]

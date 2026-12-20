@@ -3,7 +3,10 @@
 mod error;
 
 use std::collections::{BTreeMap, HashMap};
+use std::fs;
 use std::path::Path;
+
+use toml_edit::{DocumentMut, Item, Key, RawString, Table};
 
 use crate::config::{AgentSpec, ConfigError, Dag, NodeBudget, NodeSpec};
 use crate::engine::{NodeError, NodeExecutor};
@@ -14,8 +17,21 @@ pub use error::PlanError;
 /// Name of the input that holds the goal, which heads it in the user message.
 const GOAL_INPUT: &str = "goal";
 
-/// Name of the last input of a repair attempt: what the model is asked to do.
+/// Name of the input that holds the pipeline being refined.
+const PIPELINE_INPUT: &str = "pipeline";
+
+/// Name of the input that holds a refinement's instruction.
+const INSTRUCTION_INPUT: &str = "instruction";
+
+/// Name of the last input of a refinement or repair: what the model is asked
+/// to do.
 const TASK_INPUT: &str = "task";
+
+/// Root items of a pipeline file that a refinement never shows the model.
+const PROVIDER_KEYS: [&str; 3] = ["provider", "providers", "default_provider"];
+
+/// Path used in the messages of errors in generated text.
+const GENERATED_PATH: &str = "<generated>";
 
 /// Largest pipeline accepted. The prompt asks for fewer nodes than this.
 pub const MAX_NODES: usize = 7;
@@ -67,13 +83,114 @@ inputs = ["researcher"]
 pub enum PlanRequest<'a> {
     /// A new pipeline for a goal.
     Goal(&'a str),
+    /// A change to an existing pipeline.
+    Refine {
+        /// The pipeline file to change.
+        input: &'a RefineInput,
+        /// What to change, in natural language.
+        instruction: &'a str,
+    },
+}
+
+/// A pipeline file to refine, read once and validated.
+///
+/// The model is shown the file without its provider settings
+/// ([`stripped`](Self::stripped)); they are put back, unchanged, into the
+/// refined pipeline.
+#[derive(Debug)]
+pub struct RefineInput {
+    text: String,
+    dag: Dag,
+    stripped: String,
+    sections: ProviderSections,
+}
+
+/// The provider settings removed from a refined file, and where they were.
+#[derive(Debug)]
+struct ProviderSections {
+    /// The removed root items, keys and comments included, in file order.
+    items: Vec<(Key, Item)>,
+    /// Position of the file's first `[[nodes]]` header, if it has one.
+    /// Provider tables before it are put back before the answer's tables.
+    first_nodes: Option<usize>,
+}
+
+impl RefineInput {
+    /// Reads and validates `path` with the same checks as
+    /// [`Dag::from_toml`], and removes its provider settings from the text
+    /// the model is shown.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::Io`] if the file cannot be read, otherwise any error of
+    /// [`Dag::from_toml`].
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        let text = fs::read_to_string(path).map_err(|source| ConfigError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Self::from_text(text, path)
+    }
+
+    /// As [`load`](Self::load), for text already read; `path` is only used
+    /// in error messages.
+    fn from_text(text: String, path: &Path) -> Result<Self, ConfigError> {
+        let dag = Dag::parse(&text, path)?;
+        let mut doc: DocumentMut = text.parse().map_err(|error| edit_error(path, error))?;
+        let first_nodes = doc
+            .get("nodes")
+            .and_then(Item::as_array_of_tables)
+            .and_then(|nodes| nodes.iter().filter_map(Table::position).min());
+        let root = doc.as_table_mut();
+        let names: Vec<String> = root
+            .iter()
+            .map(|(key, _)| key)
+            .filter(|key| PROVIDER_KEYS.contains(key))
+            .map(str::to_owned)
+            .collect();
+        // `remove_entry` keeps the key's own comments, which `remove` drops.
+        let items = names
+            .iter()
+            .filter_map(|name| root.remove_entry(name))
+            .collect();
+        let stripped = doc.to_string();
+        Ok(Self {
+            text,
+            dag,
+            stripped,
+            sections: ProviderSections { items, first_nodes },
+        })
+    }
+
+    /// The file's text, hashed for the cache name; the model is sent
+    /// [`stripped`](Self::stripped).
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// The pipeline parsed from [`text`](Self::text).
+    pub fn dag(&self) -> &Dag {
+        &self.dag
+    }
+
+    /// [`text`](Self::text) without `[provider]`, `[providers.<name>]` and
+    /// `default_provider`: what the model is shown.
+    pub fn stripped(&self) -> &str {
+        &self.stripped
+    }
+
+    /// Number of nodes in the input.
+    pub fn node_count(&self) -> usize {
+        self.dag.nodes.len()
+    }
 }
 
 /// A validated pipeline and how it was reached.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
-    /// The pipeline's TOML: the text extracted from the reply. Ends in
-    /// exactly one newline.
+    /// The pipeline's TOML: for a goal, the text extracted from the reply;
+    /// for a refinement, that text with the input's provider settings put
+    /// back. Ends in exactly one newline.
     pub toml: String,
     /// The pipeline parsed from `toml`.
     pub dag: Dag,
@@ -155,11 +272,14 @@ impl Planner {
     ///
     /// # Errors
     ///
-    /// - [`PlanError::Empty`] if the goal is blank, before any call.
+    /// - [`PlanError::Empty`] if the goal or the instruction is blank, before
+    ///   any call.
     /// - [`PlanError::Executor`] as soon as an attempt's call fails; no
     ///   further call is made.
     /// - [`PlanError::Invalid`] if the answer of the last allowed attempt is
     ///   still invalid.
+    /// - [`PlanError::Restore`] if a refinement's provider settings cannot be
+    ///   put back into its valid answer, which would be a bug.
     pub async fn plan(
         &self,
         request: &PlanRequest<'_>,
@@ -184,7 +304,7 @@ impl Planner {
             let error = match request.check(&answer) {
                 Ok(dag) => {
                     return Ok(Plan {
-                        toml: answer,
+                        toml: request.finish(answer, &dag)?,
                         dag,
                         attempts: number,
                     })
@@ -219,7 +339,7 @@ impl Planner {
     /// `[providers.<name>]`, or any error
     /// of [`Dag::from_toml`] other than [`ConfigError::Io`].
     pub fn validate(toml_str: &str) -> Result<Dag, ConfigError> {
-        let dag = Dag::parse(toml_str, Path::new("<generated>"))?;
+        let dag = Dag::parse(toml_str, Path::new(GENERATED_PATH))?;
         // Generated text must not choose where the API key is sent, nor which
         // secret is sent as the key.
         if dag.provider.is_some() {
@@ -232,25 +352,229 @@ impl Planner {
                 section: "[providers.<name>]",
             });
         }
-        if dag.nodes.is_empty() {
-            return Err(ConfigError::Empty);
-        }
-        if dag.nodes.len() > MAX_NODES {
-            return Err(ConfigError::TooManyNodes {
-                count: dag.nodes.len(),
-                max: MAX_NODES,
-            });
-        }
+        check_size(&dag)?;
         Ok(dag)
     }
 }
 
+/// Rejects a pipeline without nodes or with more than [`MAX_NODES`].
+fn check_size(dag: &Dag) -> Result<(), ConfigError> {
+    if dag.nodes.is_empty() {
+        return Err(ConfigError::Empty);
+    }
+    if dag.nodes.len() > MAX_NODES {
+        return Err(ConfigError::TooManyNodes {
+            count: dag.nodes.len(),
+            max: MAX_NODES,
+        });
+    }
+    Ok(())
+}
+
+/// Validates a refinement's answer against the file it refines.
+///
+/// The answer may not set provider settings. The input's are copied in
+/// before the usual checks, so a node's `providers` or `model_overrides`
+/// naming a provider the input does not define is rejected.
+fn validate_refinement(answer: &str, input: &RefineInput) -> Result<Dag, ConfigError> {
+    let mut dag: Dag = toml::from_str(answer).map_err(|source| ConfigError::Parse {
+        path: GENERATED_PATH.into(),
+        source: Box::new(source),
+    })?;
+    let section = if dag.provider.is_some() {
+        Some("[provider]")
+    } else if dag.providers.is_some() {
+        Some("[providers.<name>]")
+    } else if dag.default_provider.is_some() {
+        Some("default_provider")
+    } else {
+        None
+    };
+    if let Some(section) = section {
+        return Err(ConfigError::ProviderInRefinement { section });
+    }
+    // Owned copies: every attempt borrows the input, and each answer's
+    // `Dag` must own its settings.
+    let original = input.dag();
+    dag.provider = original.provider.clone();
+    dag.providers = original.providers.clone();
+    dag.default_provider = original.default_provider.clone();
+    dag.validate()?;
+    check_size(&dag)?;
+    Ok(dag)
+}
+
+/// Puts the input's provider settings back into a valid refinement `answer`,
+/// whose pipeline with those settings is `dag`, and returns the text.
+///
+/// Provider tables keep their side of the nodes: those before the input's
+/// first `[[nodes]]` are printed before the answer's tables, the others
+/// after them, each group in its original order. Root values such as
+/// `default_provider` are printed with the root, before every table.
+fn restore(answer: &str, input: &RefineInput, dag: &Dag) -> Result<String, PlanError> {
+    let mut doc: DocumentMut = answer.parse().map_err(|error| PlanError::Restore {
+        reason: feedback(&edit_error(Path::new(GENERATED_PATH), error)),
+    })?;
+    let sections = &input.sections;
+    let mut restored = Vec::new();
+    for (_, item) in &sections.items {
+        header_positions(item, &mut restored);
+    }
+    restored.sort_unstable();
+    let (before, after): (Vec<usize>, Vec<usize>) = restored
+        .iter()
+        .partition(|&&position| sections.first_nodes.is_some_and(|first| position < first));
+    let mut largest = 0;
+    let shift = before.len();
+    // Root values and the tables before the nodes print before the answer's
+    // first table.
+    let restored_first = shift > 0
+        || sections.items.iter().any(|(_, item)| match item {
+            Item::Value(_) => true,
+            Item::Table(table) => table.is_dotted(),
+            Item::None | Item::ArrayOfTables(_) => false,
+        });
+    each_table_mut(doc.as_table_mut(), &mut |table| {
+        if let Some(position) = table.position() {
+            table.set_position(position + shift);
+            largest = largest.max(position + shift);
+            if restored_first && position == 1 && has_header(table) {
+                add_blank_line(table);
+            }
+        }
+    });
+    // The tables before the nodes take 1..=before.len(), so the tables after
+    // start past both them and the answer's tables.
+    let start = largest.max(before.len());
+    let new_positions: HashMap<usize, usize> = before
+        .iter()
+        .zip(1..)
+        .chain(after.iter().zip(start + 1..))
+        .map(|(&old, new)| (old, new))
+        .collect();
+    let first_header = new_positions
+        .values()
+        .copied()
+        .chain((largest > 0).then_some(before.len() + 1))
+        .min();
+    let root = doc.as_table_mut();
+    for (key, item) in &sections.items {
+        // Owned copies: the input is borrowed by every attempt.
+        let mut item = item.clone();
+        place_tables(&mut item, &new_positions, first_header);
+        root.insert_formatted(key, item);
+    }
+    let text = format!("{}\n", doc.to_string().trim_end());
+    let parsed =
+        Dag::parse(&text, Path::new(GENERATED_PATH)).map_err(|error| PlanError::Restore {
+            reason: feedback(&error),
+        })?;
+    if parsed != *dag {
+        return Err(PlanError::Restore {
+            reason: "the restored file differs from the validated pipeline".into(),
+        });
+    }
+    Ok(text)
+}
+
+/// Whether `table` is printed with a `[header]` of its own.
+fn has_header(table: &Table) -> bool {
+    !table.is_dotted() && !table.is_implicit()
+}
+
+/// Adds the position of every table with a header in `item`, at any depth.
+fn header_positions(item: &Item, out: &mut Vec<usize>) {
+    let mut visit = |table: &Table| {
+        if has_header(table) {
+            out.extend(table.position());
+        }
+        for (_, child) in table.iter() {
+            header_positions(child, out);
+        }
+    };
+    match item {
+        Item::Table(table) => visit(table),
+        Item::ArrayOfTables(tables) => tables.iter().for_each(visit),
+        Item::None | Item::Value(_) => {}
+    }
+}
+
+/// Calls `f` on every table below `table`, at any depth, parents first.
+fn each_table_mut(table: &mut Table, f: &mut dyn FnMut(&mut Table)) {
+    for (_, item) in table.iter_mut() {
+        match item {
+            Item::Table(child) => {
+                f(child);
+                each_table_mut(child, f);
+            }
+            Item::ArrayOfTables(tables) => {
+                for child in tables.iter_mut() {
+                    f(child);
+                    each_table_mut(child, f);
+                }
+            }
+            Item::None | Item::Value(_) => {}
+        }
+    }
+}
+
+/// Moves each restored table with a header in `item` to its new position,
+/// and gives it a blank line before its header if another table is printed
+/// before it and its comments have none.
+fn place_tables(item: &mut Item, new_positions: &HashMap<usize, usize>, first: Option<usize>) {
+    let Item::Table(table) = item else {
+        return;
+    };
+    if has_header(table) {
+        if let Some(&position) = table.position().and_then(|old| new_positions.get(&old)) {
+            table.set_position(position);
+            if first.is_some_and(|first| position > first) {
+                add_blank_line(table);
+            }
+        }
+    }
+    for (_, child) in table.iter_mut() {
+        place_tables(child, new_positions, first);
+    }
+}
+
+/// Puts a blank line before `table`'s header unless its prefix starts with
+/// one. A table without a prefix of its own already gets one when printed.
+fn add_blank_line(table: &mut Table) {
+    let Some(prefix) = table.decor().prefix().and_then(RawString::as_str) else {
+        return;
+    };
+    if !prefix
+        .trim_start_matches([' ', '\t'])
+        .starts_with(['\n', '\r'])
+    {
+        let prefix = format!("\n{prefix}");
+        table.decor_mut().set_prefix(prefix);
+    }
+}
+
+/// A `toml_edit` error as the `toml` crate's, for [`ConfigError::Parse`].
+///
+/// Text that `toml` has parsed is also valid for `toml_edit`, so this does
+/// not happen in practice.
+fn edit_error(path: &Path, error: toml_edit::TomlError) -> ConfigError {
+    ConfigError::Parse {
+        path: path.to_path_buf(),
+        source: Box::new(<toml::de::Error as serde::de::Error>::custom(error)),
+    }
+}
+
 impl PlanRequest<'_> {
-    /// Fails if the goal is blank.
+    /// Fails if the goal or the instruction is blank.
     fn check_not_blank(&self) -> Result<(), PlanError> {
         match self {
             Self::Goal(goal) if goal.trim().is_empty() => Err(PlanError::Empty { what: "goal" }),
-            Self::Goal(_) => Ok(()),
+            Self::Refine { instruction, .. } if instruction.trim().is_empty() => {
+                Err(PlanError::Empty {
+                    what: "instruction",
+                })
+            }
+            Self::Goal(_) | Self::Refine { .. } => Ok(()),
         }
     }
 
@@ -258,33 +582,99 @@ impl PlanRequest<'_> {
     fn check(&self, answer: &str) -> Result<Dag, ConfigError> {
         match self {
             Self::Goal(_) => Planner::validate(answer),
+            Self::Refine { input, .. } => validate_refinement(answer, input),
         }
     }
+
+    /// The text of a valid `answer`, whose pipeline is `dag`.
+    fn finish(&self, answer: String, dag: &Dag) -> Result<String, PlanError> {
+        match self {
+            Self::Goal(_) => Ok(answer),
+            Self::Refine { input, .. } => restore(&answer, input, dag),
+        }
+    }
+}
+
+/// The passages of [`SYSTEM_PROMPT`] that a refinement's prompt replaces,
+/// each with its replacement.
+fn refine_passages() -> [(&'static str, String); 4] {
+    [
+        (
+            "Given a goal, respond",
+            "Given a pipeline and an instruction, respond".into(),
+        ),
+        (
+            "- Keep it to 2-5 nodes.",
+            format!("- Keep the number of nodes unless the instruction changes it, and never use more than {MAX_NODES}."),
+        ),
+        (
+            "- Each node has: id, model (always 'openai:auto'), preamble, inputs.",
+            "- Each node has: id, model, preamble, inputs. Keep each existing node's model; new nodes use 'openai:auto'.".into(),
+        ),
+        (
+            "- Do not give nodes tools.",
+            "- Keep existing nodes' tools; do not give new nodes tools.".into(),
+        ),
+    ]
+}
+
+/// The system prompt of a refinement: [`SYSTEM_PROMPT`] with the passages
+/// of [`refine_passages`] replaced.
+fn refine_prompt() -> String {
+    refine_passages()
+        .iter()
+        .fold(SYSTEM_PROMPT.to_owned(), |prompt, (old, new)| {
+            prompt.replacen(old, new, 1)
+        })
+}
+
+/// What every refinement attempt asks for.
+fn refine_task() -> String {
+    format!(
+        "Change the pipeline above as the instruction says. Keep the settings of existing nodes, \
+         including `model`, `providers` and `model_overrides`, unless the instruction changes them. \
+         Keep the number of nodes unless the instruction changes it, and never use more than {MAX_NODES}. \
+         Do not add `[provider]`, `[providers.<name>]` or `default_provider`; they are kept from the \
+         original file. Reply with the complete pipeline.toml only."
+    )
 }
 
 /// Builds the spec and inputs of the attempt that follows the `rejected`
 /// answers.
 ///
 /// The first attempt for a goal is the planner's original call, so its cache
-/// key has not changed. A repair adds `answer_<k>` and `error_<k>` for each
-/// earlier attempt, then the `task`.
+/// key has not changed. A refinement sends the stripped pipeline, the
+/// instruction and its `task`. A repair adds `answer_<k>` and `error_<k>` for
+/// each earlier attempt, before the `task`.
 fn attempt(
     request: &PlanRequest<'_>,
     rejected: &[Rejected],
 ) -> (NodeSpec, HashMap<String, String>) {
-    let (preamble, mut inputs) = match request {
+    let (preamble, mut inputs, task) = match request {
         PlanRequest::Goal(goal) => (
             SYSTEM_PROMPT.to_owned(),
             vec![(GOAL_INPUT.to_owned(), goal.trim().to_owned())],
+            None,
+        ),
+        PlanRequest::Refine { input, instruction } => (
+            refine_prompt(),
+            vec![
+                (PIPELINE_INPUT.to_owned(), input.stripped().to_owned()),
+                (INSTRUCTION_INPUT.to_owned(), instruction.trim().to_owned()),
+            ],
+            Some(refine_task()),
         ),
     };
     for (k, Rejected { answer, error }) in (1..).zip(rejected) {
         inputs.push((format!("answer_{k}"), answer.to_owned()));
         inputs.push((format!("error_{k}"), error.to_owned()));
     }
-    if !rejected.is_empty() {
-        inputs.push((TASK_INPUT.to_owned(), REPAIR_TASK.to_owned()));
-    }
+    let task = match (task, rejected.is_empty()) {
+        (task, true) => task,
+        (Some(task), false) => Some(format!("{task}\n\n{REPAIR_TASK}")),
+        (None, false) => Some(REPAIR_TASK.to_owned()),
+    };
+    inputs.extend(task.map(|task| (TASK_INPUT.to_owned(), task)));
     let spec = NodeSpec {
         id: Planner::NODE_ID.into(),
         agent: AgentSpec {
@@ -427,6 +817,197 @@ mod tests {
             feedback(&error).contains("line 3, column"),
             "{}",
             feedback(&error)
+        );
+    }
+
+    #[test]
+    fn refine_prompt_states_the_limit() {
+        let prompt = refine_prompt();
+        assert!(
+            prompt.contains(&format!("never use more than {MAX_NODES}")),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("2-5"), "{prompt}");
+        assert!(refine_task().contains(&format!("never use more than {MAX_NODES}")));
+    }
+
+    #[test]
+    fn refine_prompt_replaces_exactly_four_passages() {
+        let prompt = refine_prompt();
+        for (old, new) in refine_passages() {
+            assert_eq!(SYSTEM_PROMPT.matches(old).count(), 1, "{old}");
+            assert!(!prompt.contains(old), "{old}");
+            assert_eq!(prompt.matches(new.as_str()).count(), 1, "{new}");
+        }
+        // Putting the four passages back gives the goal prompt unchanged.
+        let back = refine_passages().iter().fold(prompt, |prompt, (old, new)| {
+            prompt.replacen(new.as_str(), old, 1)
+        });
+        assert_eq!(back, SYSTEM_PROMPT);
+    }
+
+    const NODES: &str = "[[nodes]]\nid = \"a\"\nmodel = \"openai:auto\"\npreamble = \"p\"\n\n\
+        [[nodes]]\nid = \"b\"\nmodel = \"openai:auto\"\npreamble = \"q\"\ninputs = [\"a\"]\n";
+
+    fn input(text: &str) -> RefineInput {
+        match RefineInput::from_text(text.to_owned(), Path::new("p.toml")) {
+            Ok(input) => input,
+            Err(error) => panic!("{error}: {text}"),
+        }
+    }
+
+    /// The model answers with the stripped text, as `extract_toml` gives it.
+    fn round_trip(text: &str) -> String {
+        let input = input(text);
+        let answer = extract_toml(input.stripped());
+        let dag = match validate_refinement(&answer, &input) {
+            Ok(dag) => dag,
+            Err(error) => panic!("{error}: {answer}"),
+        };
+        let restored = match restore(&answer, &input, &dag) {
+            Ok(text) => text,
+            Err(error) => panic!("{error}: {answer}"),
+        };
+        assert_eq!(Planner::validate_any(&restored), *input.dag(), "{restored}");
+        restored
+    }
+
+    impl Planner {
+        /// Parses text that may have provider settings.
+        fn validate_any(text: &str) -> Dag {
+            match Dag::parse(text, Path::new(GENERATED_PATH)) {
+                Ok(dag) => dag,
+                Err(error) => panic!("{error}: {text}"),
+            }
+        }
+    }
+
+    #[test]
+    fn strip_and_restore_round_trip() {
+        let named = format!(
+            "# The pipeline.\n\n# Which provider serves nodes by default.\n\
+             default_provider = \"primary\"\n\n\
+             # Primary endpoint.\n[providers.primary]\nbase_url = \"http://primary.example/v1\"\n\
+             api_key_env = \"PRIMARY_KEY\" # set in CI\n\n\
+             [providers.backup]\nbase_url = \"http://backup.example/v1\"\napi_key_env = \"BACKUP_KEY\"\n\n\
+             {NODES}"
+        );
+        let shorthand_after = format!(
+            "{NODES}\n# Local server.\n[provider]\nbase_url = \"http://local.example/v1\"\n\
+             api_key_env = \"LOCAL_KEY\"\n"
+        );
+        let shorthand_first = format!(
+            "# Top comment.\n[provider]\nbase_url = \"http://local.example/v1\"\n\
+             api_key_env = \"LOCAL_KEY\"\n\n{NODES}"
+        );
+        let explicit_parent = format!(
+            "default_provider = \"a\"\n\n[providers]\n\n[providers.a]\nbase_url = \"http://a.example/v1\"\n\
+             api_key_env = \"A_KEY\"\n\n{NODES}"
+        );
+        let inline = format!(
+            "provider = {{ base_url = \"http://inline.example/v1\", api_key_env = \"INLINE_KEY\" }}\n\n{NODES}"
+        );
+        let dotted = format!(
+            "provider.base_url = \"http://dotted.example/v1\"\nprovider.api_key_env = \"DOTTED_KEY\"\n\n{NODES}"
+        );
+        let none = format!("# Only nodes.\n{NODES}");
+        // Layouts that print back exactly as they were written.
+        for text in [
+            &named,
+            &shorthand_after,
+            &shorthand_first,
+            &explicit_parent,
+            &inline,
+            &dotted,
+            &none,
+        ] {
+            let stripped = input(text).stripped().to_owned();
+            for secret in [".example", "_KEY", "default_provider"] {
+                assert!(!stripped.contains(secret), "{secret} in {stripped}");
+            }
+            assert!(stripped.contains("id = \"b\""), "{stripped}");
+            assert_eq!(round_trip(text), *text);
+        }
+
+        // An answer whose tables differ from the input's still gets every
+        // section back, on its own side of the nodes.
+        let one_node = "[[nodes]]\nid = \"a\"\nmodel = \"openai:auto\"\npreamble = \"p\"\n\
+            [nodes.budget]\nmax_tokens = 100\n";
+        for (text, kept) in [
+            (&named, "# Primary endpoint.\n[providers.primary]\nbase_url = \"http://primary.example/v1\"\napi_key_env = \"PRIMARY_KEY\" # set in CI\n"),
+            (&shorthand_after, "\n# Local server.\n[provider]\nbase_url = \"http://local.example/v1\"\napi_key_env = \"LOCAL_KEY\"\n"),
+        ] {
+            let input = input(text);
+            let dag = validate_refinement(one_node, &input).unwrap_or_else(|e| panic!("{e}"));
+            let restored = restore(one_node, &input, &dag).unwrap_or_else(|e| panic!("{e}"));
+            assert!(restored.contains(kept), "{restored}");
+            assert!(restored.contains("[nodes.budget]\nmax_tokens = 100\n"), "{restored}");
+        }
+        let input = input(&named);
+        let dag = validate_refinement(one_node, &input).unwrap_or_else(|e| panic!("{e}"));
+        let restored = restore(one_node, &input, &dag).unwrap_or_else(|e| panic!("{e}"));
+        assert!(restored.starts_with("# The pipeline.\n\n# Which provider serves nodes by default.\ndefault_provider = \"primary\"\n"), "{restored}");
+        assert!(
+            restored.find("[providers.backup]") < restored.find("[[nodes]]"),
+            "{restored}"
+        );
+    }
+
+    #[test]
+    fn unknown_provider_in_answer_is_rejected() {
+        let input = input(&format!(
+            "[providers.primary]\nbase_url = \"http://p/v1\"\n\n{NODES}"
+        ));
+        let answer = |name: &str| {
+            format!("[[nodes]]\nid = \"a\"\nmodel = \"openai:auto\"\npreamble = \"p\"\nproviders = [\"{name}\"]\n")
+        };
+        let result = validate_refinement(&answer("nope"), &input);
+        assert!(
+            matches!(result, Err(ConfigError::UnknownProvider { .. })),
+            "{result:?}"
+        );
+        assert!(validate_refinement(&answer("primary"), &input).is_ok());
+    }
+
+    #[test]
+    fn answer_with_provider_section_is_rejected() {
+        let input = input(NODES);
+        for (extra, section, as_goal) in [
+            (
+                "[provider]\nbase_url = \"http://x/v1\"\n",
+                "[provider]",
+                false,
+            ),
+            (
+                "[providers.x]\nbase_url = \"http://x/v1\"\n",
+                "[providers.<name>]",
+                false,
+            ),
+            ("default_provider = \"default\"\n", "default_provider", true),
+        ] {
+            let answer = if extra.starts_with('[') {
+                format!("{NODES}\n{extra}")
+            } else {
+                format!("{extra}\n{NODES}")
+            };
+            match validate_refinement(&answer, &input) {
+                Err(ConfigError::ProviderInRefinement { section: got }) => assert_eq!(got, section),
+                other => panic!("{other:?}"),
+            }
+            // A goal's answer is checked as before.
+            let goal = Planner::validate(&answer);
+            if as_goal {
+                assert!(goal.is_ok(), "{goal:?}");
+            } else {
+                assert!(
+                    matches!(goal, Err(ConfigError::GeneratedProvider { .. })),
+                    "{goal:?}"
+                );
+            }
+        }
+        assert_eq!(
+            ConfigError::ProviderInRefinement { section: "[provider]" }.to_string(),
+            "a refined pipeline may not set [provider]; the original file's provider settings are kept"
         );
     }
 

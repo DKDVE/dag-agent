@@ -347,7 +347,9 @@ impl Dag {
         Ok(dag)
     }
 
-    fn validate(&self) -> Result<(), ConfigError> {
+    /// Checks the provider settings, node IDs, models, routes and inputs,
+    /// and rejects cycles.
+    pub(crate) fn validate(&self) -> Result<(), ConfigError> {
         let default = self.validate_providers()?;
         let defined = self.provider_names();
         let mut by_id = HashMap::with_capacity(self.nodes.len());

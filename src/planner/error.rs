@@ -34,4 +34,13 @@ pub enum PlanError {
         #[source]
         source: ConfigError,
     },
+
+    /// The provider sections of a refined file could not be put back into
+    /// a valid answer. This is a bug, never the model's doing, so it is not
+    /// sent to the model.
+    #[error("could not restore the input's provider sections: {reason}")]
+    Restore {
+        /// What went wrong.
+        reason: String,
+    },
 }

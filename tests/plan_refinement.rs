@@ -12,7 +12,7 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use dag_agent::config::{ConfigError, NodeSpec};
 use dag_agent::engine::{NodeError, NodeExecutor, NodeResponse};
-use dag_agent::planner::{InvalidAttempt, Plan, PlanError, PlanRequest, Planner};
+use dag_agent::planner::{InvalidAttempt, Plan, PlanError, PlanRequest, Planner, RefineInput};
 use dag_agent::state::RunContext;
 
 const GOAL: &str = "Summarize a research paper and write a blog post";
@@ -267,4 +267,27 @@ async fn parse_error_detail_is_fed_back() {
     assert_eq!(error_1.chars().count(), 1000);
     assert!(full.starts_with(error_1));
     assert_eq!(invalid[0].1, error_1);
+}
+
+#[tokio::test]
+async fn blank_instruction_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("p.toml");
+    std::fs::write(&path, valid()).unwrap();
+    let input = RefineInput::load(&path).unwrap();
+    let request = PlanRequest::Refine {
+        input: &input,
+        instruction: "  ",
+    };
+    let (result, calls, _) = run_plan(ScriptedExecutor::answers(&[&valid()]), request, 3).await;
+    assert!(
+        matches!(
+            result,
+            Err(PlanError::Empty {
+                what: "instruction"
+            })
+        ),
+        "{result:?}"
+    );
+    assert!(calls.is_empty());
 }
