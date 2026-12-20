@@ -34,6 +34,19 @@ pub enum ReplayError {
         /// The highest format version this dag-agent reads.
         supported: u32,
     },
+
+    /// The cache file changed during the run: a line the run knows is gone or
+    /// holds another key. Run again to read the file afresh.
+    #[error(
+        "cache file `{}` changed during this run ({detail}); run again to read it afresh",
+        path.display()
+    )]
+    FileChanged {
+        /// The cache file.
+        path: PathBuf,
+        /// What was found instead of the expected line.
+        detail: String,
+    },
 }
 
 /// Reasons one line of a cache file cannot be read.
@@ -52,15 +65,18 @@ pub enum LineError {
 }
 
 impl From<ReplayError> for NodeError {
-    /// Reports a cache file written by a newer dag-agent as
-    /// [`NodeError::ValidationError`], since the input file is at fault, with
-    /// the whole message so the user sees how to fix it.
+    /// Reports a cache file written by a newer dag-agent, or one that changed
+    /// during the run, as [`NodeError::ValidationError`], since the input file
+    /// is at fault, with the whole message so the user sees which file and how
+    /// to fix it.
     ///
     /// Any other cache failure becomes [`NodeError::ProviderError`], the closest
     /// variant: the node's response could not be obtained and recorded.
     fn from(error: ReplayError) -> Self {
         match error {
-            ReplayError::NewerVersion { .. } => Self::ValidationError(error.to_string()),
+            ReplayError::NewerVersion { .. } | ReplayError::FileChanged { .. } => {
+                Self::ValidationError(error.to_string())
+            }
             ReplayError::IoError(_) | ReplayError::JsonError(_) => {
                 Self::ProviderError(error.to_string())
             }

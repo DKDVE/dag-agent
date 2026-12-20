@@ -794,6 +794,21 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn file_changed_maps_to_validation_error() {
+        let path = PathBuf::from("/tmp/some/cache.jsonl");
+        let error = ReplayError::FileChanged {
+            path: path.clone(),
+            detail: "the line at byte 7 no longer holds the expected key".to_owned(),
+        };
+        let NodeError::ValidationError(message) = NodeError::from(error) else {
+            panic!("FileChanged is not a ValidationError");
+        };
+        for text in ["/tmp/some/cache.jsonl", "byte 7", "changed during this run"] {
+            assert!(message.contains(text), "`{text}` not in: {message}");
+        }
+    }
+
     #[tokio::test]
     async fn put_reports_unwritable_path() -> Result<(), ReplayError> {
         let dir = tempfile::tempdir()?;
