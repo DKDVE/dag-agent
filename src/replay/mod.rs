@@ -1,6 +1,7 @@
 //! Response cache, per-node JSONL logging, and re-run support.
 
 mod error;
+mod index;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
