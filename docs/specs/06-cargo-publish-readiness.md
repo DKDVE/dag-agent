@@ -1,6 +1,6 @@
 # 06 — `cargo publish` readiness
 
-**Status:** Approved
+**Status:** Plan in review
 **Backlog item:** 06 · **Depends on:** 01 (`ResponseCache::key_for`), 02, 03, 05
 
 ## What
@@ -94,8 +94,114 @@ Recorded from the person's answers on 2026-12-18.
 
 ## Open questions
 
-None.
+- **06.9 `Dag::validate` (question on approved Decision R3a; blocks approval of the plan):** the planner calls `dag.validate()` on a refinement answer after copying the input's provider settings into it (`src/planner/mod.rs:411`). `Dag::validate` is `pub(crate)` (`src/config/mod.rs:352`), and R3a does not list it, so after the move the binary cannot call it. A trial move on a scratch worktree (2026-12-20) confirmed this is the only item besides `user_message` and `Dag::parse` that the binary lacks. Options: **(a, recommended)** make `Dag::validate` public with a `///` comment: a library user who builds or edits a `Dag` in code needs to check it, exactly as the planner does; AC7b's net change becomes three items made public plus `key_for`. (b) keep it private: `validate_refinement` serializes the edited `Dag` back to TOML with `toml::to_string` and calls `Dag::parse`, a round trip with its own error path, kept only to avoid one public method. The plan below assumes (a). If the person picks (a), they also edit the approved text, which is theirs: AC7b gains `grep -n 'pub fn validate' src/config/mod.rs` prints one line, and R3a's "Net change: two items become public" and the matching sentence under Risks ("Net change: two items become public and one new function is added") become three.
 
 ## How
 
-_Left empty until Status is `Approved`._
+### What a trial move showed (2026-12-20)
+
+On a throwaway worktree of `master` (`23c6e61`, discarded afterwards), `planner` and `ui` were moved into the binary with `crate::` rewritten to `dag_agent::`. Findings this plan relies on:
+
+- The binary then needs exactly three library items that are not public: `nodes::user_message`, `config::Dag::parse` and `config::Dag::validate` (06.9). `ResponseCache::key_for` is already public (`src/replay/mod.rs:260`), and `ui` no longer uses `format_inputs` (`src/ui/runner.rs:151` uses `key_for`).
+- Four test files import the moving modules, not two: `tests/planner.rs`, `tests/ui.rs`, the in-process half of `tests/plan_refinement.rs` (lines 1-297, 6 tests; it imports `dag_agent::planner` at line 15) and the `#[cfg(feature = "tui")] mod tui` of `tests/per_node_hashing.rs` (line 590, 4 tests).
+- In the binary, items that only the moved tests call are dead code under `clippy -D warnings`: `Planner::generate_dag` (`src/planner/mod.rs:260`) and `App::mode`, `App::runs`, `App::should_quit` (`src/ui/mod.rs:243-259`); `App::nodes` is called by nothing at all.
+- `RUSTDOCFLAGS='-D missing_docs -D warnings' cargo doc --no-deps` then fails on one thing only: the doc of `user_message` links to the private `document_section` (`src/nodes/llm.rs:261`). Both feature sets.
+- With the `include` list below and copies of the four moved test files placed in `src/` (a second trial, since the first had not moved them), `cargo package --no-verify` packed 36 files, 160,245 bytes (156.5 KiB) compressed, under AC3's 204,800. Step 6 measures again on the real branch and records the count.
+
+### Design
+
+**Library (`src/lib.rs`, `src/config/mod.rs`, `src/nodes/`)**
+- `src/lib.rs`: drop `pub mod planner;` and `#[cfg(feature = "tui")] pub mod ui;`, leaving the five `pub mod` lines of AC7. Add `#![warn(missing_docs)]` so `clippy -D warnings` keeps every public item documented between releases, not only when AC8's command is run. The crate-level `//!` doc says the API is unstable while the version is 0.x, names the five modules, and carries three doctests: one passing (`use dag_agent::nodes::MockNodeExecutor;` building an executor) and two `compile_fail` (`use dag_agent::planner;`, `use dag_agent::ui;`), so AC7 is checked by `cargo test --doc`.
+- `config::Dag::parse` and `config::Dag::validate` (06.9): `pub(crate)` → `pub`, each with a doc comment saying what it checks and an example (doctest) that parses `pipeline.toml`-style text.
+- `nodes::user_message`: `pub(crate) fn` → `pub fn` in `src/nodes/llm.rs`, re-exported with the other public items (`pub use llm::{parse_model, user_message, RigNodeExecutor};`); the `#[cfg(feature = "tui")] pub(crate) use` line goes. Its doc comment drops the link to the private `document_section` and says in words when the document is shown. `format_inputs` stays `pub(crate)` (R3a).
+
+**Binary (`src/main.rs`, `src/planner/`, `src/ui/`)**
+- The directories stay where they are; `src/main.rs` declares `mod planner;` and `#[cfg(feature = "tui")] mod ui;` next to `mod diff;`, the same pattern `diff.rs` already uses. So `git log --follow` keeps their history and no file moves. `use dag_agent::planner::…` and `use dag_agent::ui::{self, UiOptions}` become `use crate::planner::…` and `use crate::ui::UiOptions` (the module itself is now in scope).
+- Inside both modules `crate::config`, `crate::engine`, `crate::nodes`, `crate::replay`, `crate::state` become `dag_agent::…`, in code and in intra-doc links. Nothing else changes in their logic.
+- `Planner::generate_dag`, `App::mode`, `App::runs`, `App::should_quit` get `#[cfg(test)]`, since only tests call them. `App::nodes` is deleted.
+- `--seed` (06.1): the `seed` field of `Cli` (`src/main.rs:87-89`) and the `eprintln!("seed: …")` line (`src/main.rs:208`) go. clap then rejects `--seed` as an unexpected argument with exit code 2.
+
+**Tests that move (AC7a)**
+- `tests/planner.rs`: its 9 in-process tests go to `src/planner/planner_tests.rs`. Its 2 subprocess tests (`plan_needs_an_api_key_but_no_config`, `plan_usage_errors_are_rejected`) go to `tests/cli.rs` (R3b) with the helpers they use: its `run` (tests/planner.rs:169-179), which runs in an empty temporary directory, is renamed `run_in_empty_dir` because `tests/cli.rs:11` already has a different `run`, and `GOAL`, which both use (tests/planner.rs:183, :191), moves with them. The file is deleted.
+- `tests/plan_refinement.rs` lines 1-297 (6 tests, `ScriptedExecutor`, `run_plan` and their helpers) go to `src/planner/refinement_tests.rs`. The 29 binary tests after line 298 (28 run by default; `record_parse_error_fixture` is `#[ignore]`) stay in `tests/plan_refinement.rs`, which keeps `mod common;`, because they need `CARGO_BIN_EXE_dag-agent` and `common::MockServer`. The binary tests also use helpers from the top of the file: `GOAL` (line 18), `pipeline` (21), `valid` (33), `cyclic` (37) and the `HashSet` import (9). These stay in the file and are copied into `refinement_tests.rs` too, about 25 lines. The file's module doc (lines 1-5) is rewritten to describe only the binary tests.
+- `tests/ui.rs` (5 tests) goes to `src/ui/app_tests.rs`. The file is deleted, and so is its `[[test]] name = "ui"` entry in `Cargo.toml`: the `#[cfg(feature = "tui")] mod ui;` gate now covers its tests.
+- The `mod tui` of `tests/per_node_hashing.rs` (4 tests) goes to `src/ui/hashing_tests.rs`, with copies of the file-level helpers it uses through `use super::*`: `PIPELINE`, `BASELINE`, `NEWER_LINE`, `RESPONSES`, `record`, `pipeline_toml`, `lines`, `line_of`, `assert_names_newer_line`. The originals stay, since the file's other tests use them. Counting the plan_refinement helpers above, the moves duplicate about 95 lines of test code; the alternative, a shared test-support module compiled into the library, would put test code into the published API.
+- Each new file is declared at the bottom of its parent module as `#[cfg(test)] mod <name>;`, so the unit-test rule of CLAUDE.md holds without growing `src/planner/mod.rs` (1,172 lines) and `src/ui/mod.rs` (828 lines) by 900 more. Test function names do not change; their paths gain the module prefix (`planner::planner_tests::valid_toml_is_accepted`). Paths such as `pipeline.toml` and `ci/baseline.jsonl` already use `env!("CARGO_MANIFEST_DIR")`, which unit tests also have. The dev-dependencies (`tempfile`, `proptest`, `tokio` with `test-util`) are available to the binary's unit tests.
+
+**Packaging (`Cargo.toml`)**
+- Add `description = "Deterministic multi-agent DAG runtime for LLM pipelines, with byte-identical replay"`, `repository = "https://github.com/DKDVE/dag-agent"`, `readme = "README.md"`, `keywords = ["llm", "agent", "dag", "pipeline", "replay"]` (crates.io allows 5), `categories = ["command-line-utilities", "development-tools"]` (both valid crates.io slugs).
+- Replace `exclude = ["/bench/"]` with an allow-list: `include = ["/src/**/*.rs", "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE", "/pipeline.toml"]`. An allow-list cannot pick up a new top-level directory by accident, which a deny-list of `ci/`, `docs/`, `.claude/`, `bench/`, `runs/`, `.github/` and the `.txt` files would. `pipeline.toml` stays because the README's example is that file. Tests and benches are left out; cargo prints "ignoring test … not included" for each and drops those targets from the packaged manifest, which is what Risks already accepts ("tests run from the repo").
+- The comment on the `tui` feature drops "and `dag_agent::ui`".
+
+**README**
+- "Install": `cargo install --locked dag-agent` first, with one sentence on why `--locked` (builds with the tested `Cargo.lock`); building from a clone stays as the second option.
+- New `## Optional features` section, after Quick Start: a table of every feature with its default (`tui`, on) and what turning it off removes; the paragraph about `--no-default-features` moves there, and gains the install form `cargo install --locked --no-default-features dag-agent`. Item 07 adds `wasm-tools` (06.8).
+- "Project Structure": `lib.rs` is described as the public library API (the five modules); `planner/` and `ui/` are marked as part of the binary; the `tests/` list drops `planner.rs` and `ui.rs` and says `cli.rs` also covers `plan`'s usage errors.
+- The "Tests: 98 passing" badge is not touched; Risks names it, but no decision asks for a change (see "Not done by this plan").
+
+**CI (`.github/workflows/dag-agent.yml`, `release` job)**
+- New step after the release build: `cargo package --locked` (the same verifying build `cargo publish` does, from the packaged contents only), then AC2's `grep` must match nothing and AC3's size must be ≤ 204800 (the `.crate` path built from the version `cargo metadata` reports, so a version bump cannot point the check at a missing file), the same `rc=1` pattern the workflow already uses for grep. So a later file or dependency cannot silently break packaging. `cargo package` without `--no-verify` compiles the crate once more in the dev profile; it runs in the `release` job, which already builds and is not the contributor's gate.
+
+### Files touched
+
+- `src/lib.rs`, `src/config/mod.rs`, `src/nodes/mod.rs`, `src/nodes/llm.rs` (library)
+- `src/main.rs`, `src/planner/mod.rs`, `src/planner/error.rs`, `src/ui/mod.rs`, `src/ui/error.rs`, `src/ui/runner.rs`, `src/ui/widgets.rs` (binary; imports and `#[cfg(test)]` only, besides `main.rs`)
+- New: `src/planner/planner_tests.rs`, `src/planner/refinement_tests.rs`, `src/ui/app_tests.rs`, `src/ui/hashing_tests.rs`
+- Deleted: `tests/planner.rs`, `tests/ui.rs`. Changed: `tests/cli.rs`, `tests/plan_refinement.rs`, `tests/per_node_hashing.rs`
+- `Cargo.toml`, `README.md`, `.github/workflows/dag-agent.yml`, this spec, `docs/specs/README.md`
+- Not touched: `ci/baseline.jsonl`, `ci/expected.txt`, `Cargo.lock` (no dependency changes)
+
+**Public API changes** (all breaking for anyone using today's unpublished API; there is no published version yet)
+- Removed: the modules `dag_agent::planner` and `dag_agent::ui`, with everything in them.
+- Made public: `nodes::user_message`, `config::Dag::parse`, `config::Dag::validate` (06.9).
+- Unchanged: `ResponseCache::key_for` (public since item 01); `nodes::format_inputs` stays crate-private.
+- CLI: `--seed` removed.
+
+### Test plan
+
+| AC | Checked by | New or existing |
+|---|---|---|
+| AC1 | `cargo package` (the verify build `publish --dry-run` runs) by me; `cargo publish --dry-run` by the person (see "Not done by this plan"); `cargo metadata … .version` = `0.1.0` | command |
+| AC2 | `cargo package --list \| grep -E …` prints nothing; also a CI step | command, CI |
+| AC3 | `cargo package && stat -c %s target/package/dag-agent-0.1.0.crate` ≤ 204800; also a CI step | command, CI |
+| AC4 | `cargo metadata --format-version 1 --no-deps \| jq` on the five fields | command |
+| AC5 | the `cargo install --locked --path target/package/dag-agent-0.1.0 --root "$ROOT"` sequence from the spec, run by hand | command |
+| AC6 | new `tests/cli.rs::seed_flag_is_rejected`: `--config pipeline.toml --validate --seed 7` exits 2 and stderr names `--seed`; `--help` stdout does not contain `seed` | new test |
+| AC7 | the `grep` lines; `cargo test --doc` runs the two `compile_fail` doctests and the passing `nodes` doctest in `src/lib.rs`; `cargo run -- --config pipeline.toml --validate` exits 0 | new doctests, command |
+| AC7a | `test ! -e tests/planner.rs && test ! -e tests/ui.rs`; `cargo test --bin dag-agent` lists and passes the 24 moved unit tests (9 + 6 + 5 + 4); `cargo test --test cli -- plan_needs_an_api_key_but_no_config plan_usage_errors_are_rejected` passes 2 | moved tests |
+| AC7b | the `grep` lines of AC7b (plus `pub fn validate` if the person adds it, 06.9); doctests on `Dag::parse`, `Dag::validate` and `user_message` call them from outside the crate | new doctests |
+| AC8 | `RUSTDOCFLAGS='-D missing_docs -D warnings' cargo doc --no-deps`, with and without default features; `grep -n unstable src/lib.rs`; `#![warn(missing_docs)]` keeps it under clippy | command |
+| AC9 | `grep -c 'cargo install --locked dag-agent' README.md` ≥ 1 | command |
+| AC9a | `grep -n '^## Optional features' README.md` prints one line; each feature name from `cargo metadata` appears in it | command |
+| AC10 | index: 01, 02, 03, 05 are `Done` (true on 2026-12-20) | index |
+
+No proptest invariant changes: topological sort is untouched. The moved tests are the existing ones; none is rewritten beyond `use` lines.
+
+### Cache format and determinism
+
+Nothing in the cache format, the key or execution changes. `--seed` never reached the key or any node: the key is built from the node ID, input, model, preamble, `max_tokens` and the document (`ResponseCache::key`, `src/replay/mod.rs:217-247`; `key_for`, `:249-274`). The planner and the TUI keep their code; only their imports change, so `ResponseCache::key_for` still computes the TUI's keys and the planner's sessions replay from the same files (`tests/fixtures/plan_parse_error.jsonl` and the 28 binary tests that run by default in `tests/plan_refinement.rs` check this). `ci/baseline.jsonl` replays to `ci/expected.txt` in `/verify` and, from the installed packaged binary, in AC5. No new baseline is needed.
+
+### Binary size and build time
+
+No dependency is added or removed, and `Cargo.lock` does not change. The build records the stripped release binary size before (on `master`) and after (on the branch), with the same `strip -o` command as CI, in this spec under "Measurements". Build time for users of `cargo install` is the same dependency graph as today.
+
+### Ordered steps
+
+Each step: failing test first where there is one, then the change, `cargo check` (and `cargo check --no-default-features` for steps 4-5), one Conventional Commit.
+
+1. `git switch -c feat/06-cargo-publish-readiness`; set Status `In progress`. Build `--release` on `master` first and record the stripped size. Commit `docs(specs): start item 06`.
+2. AC6: add `seed_flag_is_rejected` to `tests/cli.rs` (fails: `--seed` is accepted), remove the flag and its `eprintln!`. Commit `feat(cli)!: remove the unused --seed flag`.
+3. AC7b, AC8: add doctests to `Dag::parse`, `Dag::validate` and `user_message` (fail: private), make them public with docs, re-export `user_message`, drop the private link. Crate doc in `src/lib.rs` with the unstable note and the passing `nodes` doctest. `#![warn(missing_docs)]` is added in step 5, once `planner` and `ui` have left the library. Commit `feat(api)!: make Dag::parse, Dag::validate and user_message public`.
+4. AC7, AC7a for the planner: add the `compile_fail` doctest `use dag_agent::planner;` (fails: it compiles). Then `mod planner;` in `main.rs`, rewrite imports, `#[cfg(test)]` on `generate_dag`, move the tests (`planner_tests.rs`, `refinement_tests.rs`, two subprocess tests to `tests/cli.rs`), delete `tests/planner.rs`, cut `tests/plan_refinement.rs` to its binary tests. Commit `refactor!: move the planner into the binary`.
+5. Same for the TUI: `compile_fail` doctest `use dag_agent::ui;` first; `#[cfg(feature = "tui")] mod ui;`, imports, `#[cfg(test)]` on the three `App` methods, delete `App::nodes`, move `tests/ui.rs` and the `mod tui` of `tests/per_node_hashing.rs`, drop the `[[test]] name = "ui"` entry. Add `#![warn(missing_docs)]` to `src/lib.rs`. Run `cargo clippy --all-targets -- -D warnings` with and without default features. Commit `refactor!: move the terminal UI into the binary`.
+6. AC1-AC4: Cargo metadata and the `include` list; run `cargo package`, the AC2 `grep`, the AC3 `stat`, the AC4 `cargo metadata`. Commit `build: add crates.io metadata and package allow-list`.
+7. AC9, AC9a: README install, "Optional features", project structure. Commit `docs(readme): install from crates.io and list optional features`.
+8. CI step for AC2/AC3. Commit `ci: check the package contents and size`.
+9. AC5 by hand from the packaged crate; `/verify`; release build and stripped size after; rust-reviewer on `git diff master...HEAD`, fix and re-run `/verify`; tick the ACs with test names, record both sizes, Status `Ready to merge`, index. Commit `docs(specs): item 06 ready to merge`.
+
+### Not done by this plan
+
+- `cargo publish --dry-run` (AC1's command): this session's permission rules deny every `cargo publish` command, dry-run included, so I cannot run it. I run `cargo package`, which does the same verification build from the packaged files; AC1 therefore stays unticked at `Ready to merge`. The person either accepts `cargo package` as the evidence or runs `cargo publish --dry-run` before setting `Done`.
+- The README test-count badge stays as it is. If the person wants it gone or generated, that is a separate change.
+- `cargo publish` itself (Non-goals), and re-checking the crate name (06.5).
+- Stale citations in the approved sections, for the person (the plan does not edit approved text): AC7a's `tests/planner.rs:168-170` is now `:169-171`; Risks cites `src/planner.rs:102` (now `src/planner/mod.rs:142`, `:351`, `:491`), `src/config/mod.rs:114` (now `:341`) and `src/replay/mod.rs:17` (now `:20`); Constraints cites `src/replay/mod.rs:59-82` for the key, which is at `:217-274`.
