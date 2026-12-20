@@ -727,4 +727,35 @@ mod tui {
         assert_eq!(ui.calls.load(Ordering::SeqCst), 0);
         assert_eq!(std::fs::read_to_string(&cache).unwrap(), contents);
     }
+
+    // Item 08, AC8: each TUI run reads the file afresh, so a newer line
+    // appended between two runs is refused by the second.
+    #[tokio::test]
+    async fn newer_line_between_tui_runs_is_refused() {
+        for second_is_live in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let cache = dir.path().join("run.jsonl");
+            // The first run's pre-run check loads an existing file.
+            std::fs::copy(BASELINE, &cache).unwrap();
+            let mut ui = Ui::new(cache.clone());
+            ui.press('r');
+            ui.finish().await;
+            assert!(ui.screen().contains("DONE (live)"), "{}", ui.screen());
+            let calls = ui.calls.load(Ordering::SeqCst);
+
+            let mut contents = std::fs::read_to_string(&cache).unwrap();
+            contents.push_str(&format!("{NEWER_LINE}\n"));
+            std::fs::write(&cache, &contents).unwrap();
+            let newer_line = contents.lines().count();
+            assert_eq!(newer_line, 7);
+
+            ui.press(if second_is_live { 'r' } else { 'R' });
+            ui.finish().await;
+            let screen = ui.screen();
+            assert!(screen.contains("Run failed"), "{screen}");
+            assert_names_newer_line(&screen, &cache, newer_line);
+            assert_eq!(ui.calls.load(Ordering::SeqCst), calls);
+            assert_eq!(std::fs::read_to_string(&cache).unwrap(), contents);
+        }
+    }
 }

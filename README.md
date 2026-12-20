@@ -288,7 +288,7 @@ src/
 │   ├── retry.rs     Retries and backoff within one provider
 │   ├── failover.rs  Tries a node's providers in order
 │   └── mock.rs      Canned outputs for tests
-├── replay/          Response cache, stored as JSONL
+├── replay/          Response cache, stored as JSONL and read once per run
 ├── state/           RunContext, shared by all nodes of a run
 └── ui/
     ├── mod.rs       App state and event loop
@@ -298,6 +298,7 @@ src/
     └── widgets.rs   DAG, output, diff and status bar drawing
 tests/
 ├── cli.rs           --validate, --diff and --input flags
+├── cache_index.rs   The cache file read once per run, and what a run sees
 ├── common/          Mock server and fake transport shared by provider tests
 ├── e2e.rs           Run a pipeline, then replay it from its cache
 ├── failover.rs      Named providers, failover, --strict and served_by

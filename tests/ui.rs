@@ -41,6 +41,7 @@ struct Ui {
     app: App,
     terminal: Terminal<TestBackend>,
     gate: Arc<Semaphore>,
+    cache: PathBuf,
     _dir: tempfile::TempDir,
 }
 
@@ -49,6 +50,7 @@ impl Ui {
         let config = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/pipeline.toml"));
         let dir = tempfile::tempdir().unwrap();
         let gate = Arc::new(Semaphore::new(0));
+        let cache = dir.path().join("run.jsonl");
         let executor = GatedExecutor {
             gate: Arc::clone(&gate),
             calls: Default::default(),
@@ -57,12 +59,13 @@ impl Ui {
             app: App::new(
                 Dag::from_toml(&config).unwrap(),
                 config,
-                ResponseCache::new(dir.path().join("run.jsonl")),
+                ResponseCache::new(cache.clone()),
                 Arc::new(executor),
                 RunContext::default(),
             ),
             terminal: Terminal::new(TestBackend::new(120, 30)).unwrap(),
             gate,
+            cache,
             _dir: dir,
         }
     }
@@ -172,4 +175,44 @@ async fn small_terminals_do_not_panic() {
     }
     ui.press('q');
     assert!(ui.app.should_quit());
+}
+
+// Item 08, AC8 — a replay after a live run returns its responses
+
+#[tokio::test]
+async fn replay_after_live_run_returns_its_responses() {
+    let mut ui = Ui::new();
+    ui.gate.add_permits(3);
+    ui.press('r');
+    ui.wait_for("DONE (live)").await;
+    ui.press('R');
+    ui.wait_for("DONE (replay)").await;
+    let screen = ui.screen();
+    for id in ["researcher", "writer", "critic"] {
+        assert!(screen.contains(&format!("{id}  done")), "{id}:\n{screen}");
+    }
+    // Every node's output on the replay is the live run's.
+    let runs = ui.app.runs();
+    assert_eq!(runs.len(), 2);
+    assert!(runs[1].replay);
+    for (id, call) in [("researcher", 0), ("writer", 1), ("critic", 2)] {
+        let live = format!("{id} output {call}");
+        assert_eq!(runs[0].output(id), Some(live.as_str()));
+        assert_eq!(runs[1].output(id), Some(live.as_str()), "{id}");
+    }
+}
+
+// Item 08, AC3 — deleting the file between TUI runs is a miss, not an error
+
+#[tokio::test]
+async fn deleted_between_tui_runs_is_a_miss() {
+    let mut ui = Ui::new();
+    ui.gate.add_permits(3);
+    ui.press('r');
+    ui.wait_for("DONE (live)").await;
+    std::fs::remove_file(&ui.cache).unwrap();
+    ui.press('R');
+    ui.wait_for("no cached response").await;
+    let screen = ui.screen();
+    assert!(!screen.contains("changed during this run"), "{screen}");
 }

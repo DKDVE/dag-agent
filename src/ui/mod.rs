@@ -307,10 +307,12 @@ impl App {
     }
 
     fn start_run(&mut self, replay: bool) {
-        // A replay refuses newer cache lines through its lookups; a live run
-        // only appends, so it checks the file before the first node starts.
-        let check = (!replay).then(|| self.cache.clone());
-        let cache = self.cache.clone();
+        // Each run reads the cache file afresh (item 08, Decision 08.5); the
+        // check and the executor share that run's one read. A replay refuses
+        // newer cache lines through its lookups; a live run only appends, so
+        // it checks the file before the first node starts.
+        let cache = self.cache.new_run();
+        let check = (!replay).then(|| cache.clone());
         let executor = if replay {
             runner::replay_executor(cache)
         } else {
