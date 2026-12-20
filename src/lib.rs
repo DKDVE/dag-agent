@@ -53,11 +53,17 @@
 //! assert_eq!(outputs[1].output, "article");
 //! # });
 //! ```
+//!
+//! The planner (`dag-agent plan`) is part of the command-line tool, not of
+//! this library:
+//!
+//! ```compile_fail
+//! use dag_agent::planner;
+//! ```
 
 pub mod config;
 pub mod engine;
 pub mod nodes;
-pub mod planner;
 pub mod replay;
 pub mod state;
 #[cfg(feature = "tui")]

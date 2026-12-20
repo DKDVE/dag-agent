@@ -9,9 +9,11 @@ use std::path::Path;
 
 use toml_edit::{DocumentMut, Item, Key, RawString, Table};
 
-use crate::config::{AgentSpec, ConfigError, Dag, NodeBudget, NodeSpec};
-use crate::engine::{NodeError, NodeExecutor};
-use crate::state::RunContext;
+use dag_agent::config::{AgentSpec, ConfigError, Dag, NodeBudget, NodeSpec};
+#[cfg(test)]
+use dag_agent::engine::NodeError;
+use dag_agent::engine::NodeExecutor;
+use dag_agent::state::RunContext;
 
 pub use error::PlanError;
 
@@ -242,7 +244,7 @@ impl Planner {
 
     /// Creates a planner that makes its LLM calls through `executor`.
     ///
-    /// Pass a [`CachedExecutor`](crate::replay::CachedExecutor) to record the
+    /// Pass a [`CachedExecutor`](dag_agent::replay::CachedExecutor) to record the
     /// response.
     pub fn new(executor: Box<dyn NodeExecutor>) -> Self {
         Self { executor }
@@ -257,6 +259,9 @@ impl Planner {
     ///
     /// Returns [`NodeError::ValidationError`] if `goal` is blank, or any error
     /// of the executor.
+    ///
+    /// Only tests call it; `dag-agent plan` uses [`plan`](Self::plan).
+    #[cfg(test)]
     pub async fn generate_dag(&self, goal: &str) -> Result<String, NodeError> {
         if goal.trim().is_empty() {
             return Err(NodeError::ValidationError("the goal is empty".into()));
@@ -799,7 +804,7 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     use super::*;
-    use crate::replay::ResponseCache;
+    use dag_agent::replay::ResponseCache;
 
     fn sha256_hex(text: &str) -> String {
         Sha256::digest(text)
@@ -1170,3 +1175,8 @@ mod tests {
         assert_eq!(extract_toml(&format!("```toml\n{toml}```")), toml);
     }
 }
+
+#[cfg(test)]
+mod planner_tests;
+#[cfg(test)]
+mod refinement_tests;
