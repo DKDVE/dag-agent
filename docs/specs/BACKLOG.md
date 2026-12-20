@@ -95,11 +95,18 @@ What the code shows today:
 **Goal:** find, with measurements, why `bench/compare.py`'s stability check keeps flagging a timing over 10 %, before changing the script or the criterion.
 
 What the code and CI show today:
-- Three of the last four CI comparisons flagged a row over 10 %: item 00's first run (`minimal --replay` 14.1 %), pull request #17 attempt 1 (`dag-agent --validate` 10.4 %), and run 50651870053 (`dag-agent --replay` 33.3 %, 3.91 ms against 2.93 ms, while the `/bin/true` control moved 0.0 % and `dag-agent --validate` 1.8 %). The check never fails the job (`bench/compare.py` stability form), but a flagged run cannot be used for reference numbers (item 00, Decision 00.12; item 00b, Design 1).
+- CI comparisons that flagged a row over 10 %:
+  - item 00's first run: `minimal --replay` 14.1 %;
+  - pull request #17 attempt 1: `dag-agent --validate` 10.4 %;
+  - run 50651870053: `dag-agent --replay` 33.3 % (3.91 ms against 2.93 ms), while the `/bin/true` control moved 0.0 % and `dag-agent --validate` 1.8 %;
+  - run 50654278135 (<https://github.com/DKDVE/dag-agent/actions/runs/50654278135>): `dag-agent --replay` 22.9 % (2.51 ms against 3.08 ms) and `minimal --replay` 15.5 % (36.87 ms against 42.60 ms), while every `--validate` row stayed within 4.4 % and the control within 0.8 %.
+- The check never fails the job (`bench/compare.py` stability form), but a flagged run cannot be used for reference numbers (item 00, Decision 00.12; item 00b, Design 1).
 - CI runs `compare.py` twice in the `release` job and compares the two JSON reports (`.github/workflows/dag-agent.yml:74-76`). The relative difference is |run 1 - run 2| / the smaller median, with a fixed 10 % limit.
 - The cache is copied with `shutil.copyfile` once per `compare.py` run (`bench/compare.py:290`), before the AC2 output check (`check_outputs`) and before any timed run, not before each timed replay. Timing order within one run is the control, then all three `--validate` measurements, then all three `--replay` measurements (`compare`, `MODES`), so `dag-agent --replay` is timed right after `idiomatic --validate`.
-- Before every timed run, GNU time writes peak RSS to a small file (`measure_once`, `-o rss_file`), and the script reads it back.
+- At the end of every timed run, inside the measured window, GNU time writes peak RSS to a small file (`measure_once`, `-o rss_file`), and the script reads it back.
 
 Hypotheses to test, not conclusions:
 1. Copying the cache, and the disk writeback that follows, disturbs the timed replays that come after it.
 2. A purely relative 10 % limit is fragile for processes that take a few milliseconds, where a 1 ms disturbance is already over 30 %.
+
+Observation, not conclusion: in the last two runs (50651870053 and 50654278135) only `--replay` rows were flagged, for both a Rust and a Python implementation. That suggests the cause lies in how replay is measured rather than in dag-agent's code. `minimal --replay` is not timed right after `idiomatic --validate` (the order within a mode is `dag-agent`, `minimal`, `idiomatic`; `commands` in `bench/compare.py`), so its flag weakens the explanation that the slow measurement before `dag-agent --replay` disturbs it.
