@@ -703,6 +703,11 @@ async fn existing_plan_is_refined() {
         ),
         "{written}"
     );
+    // The answer's first table does not run into the restored root value.
+    assert!(
+        written.contains("default_provider = \"primary\"\n\n[[nodes]]"),
+        "{written}"
+    );
     assert!(written.contains("# Primary endpoint.\n[providers.primary]\nbase_url = \"http://primary.invalid/v1\"\napi_key_env = \"PRIMARY_KEY\"\n"), "{written}");
     assert!(written.contains("[providers.backup]\nbase_url = \"http://backup.invalid/v1\"\napi_key_env = \"BACKUP_KEY\"\n"), "{written}");
     let refined = dag_agent::config::Dag::from_toml(&path).unwrap();
@@ -1110,4 +1115,35 @@ async fn parse_error_session_fixture_replays() {
     assert_eq!(run.stdout, format!("{}\n", last.trim()));
     assert!(run.stderr.contains("attempt 1 failed validation: failed to parse config file `<generated>`: TOML parse error at line 3, column 9"), "{}", run.stderr);
     assert_eq!(std::fs::read(&copy).unwrap(), before);
+}
+
+#[tokio::test]
+async fn refine_session_with_named_providers_replays_without_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("p.toml"), named_input()).unwrap();
+    let mock = MockServer::start(vec![Reply::ok(&nodes(9)), Reply::ok(&named_answer())]).await;
+    let args = ["plan", "--refine", "p.toml", INSTRUCTION];
+    let first = dag_agent(
+        dir.path(),
+        &args,
+        &[
+            ("DAG_AGENT_BASE_URL", &mock.url),
+            ("PRIMARY_KEY", "test"),
+            ("BACKUP_KEY", "test"),
+        ],
+    )
+    .await;
+    assert_eq!(first.code, Some(0), "{}", first.stderr);
+    assert_eq!(mock.count(), 2);
+    let toml = std::fs::read(dir.path().join("generated.toml")).unwrap();
+    std::fs::remove_file(dir.path().join("generated.toml")).unwrap();
+
+    // Neither key variable nor the base URL is set.
+    let second = dag_agent(dir.path(), &args, &[]).await;
+    assert_eq!(second.code, Some(0), "{}", second.stderr);
+    assert_eq!(
+        std::fs::read(dir.path().join("generated.toml")).unwrap(),
+        toml
+    );
+    assert_eq!(mock.count(), 2);
 }

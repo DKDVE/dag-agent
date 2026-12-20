@@ -1,4 +1,5 @@
-//! Generates a pipeline from a goal written in natural language.
+//! Generates a pipeline from a goal written in natural language, or refines
+//! an existing one, and repairs answers that fail validation.
 
 mod error;
 
@@ -434,11 +435,19 @@ fn restore(answer: &str, input: &RefineInput, dag: &Dag) -> Result<String, PlanE
             Item::Table(table) => table.is_dotted(),
             Item::None | Item::ArrayOfTables(_) => false,
         });
+    // The answer's first table, whatever number `toml_edit` gave it.
+    let mut first_answer_table = None;
+    each_table_mut(doc.as_table_mut(), &mut |table| {
+        if let Some(position) = table.position().filter(|_| has_header(table)) {
+            first_answer_table =
+                Some(first_answer_table.map_or(position, |first: usize| first.min(position)));
+        }
+    });
     each_table_mut(doc.as_table_mut(), &mut |table| {
         if let Some(position) = table.position() {
             table.set_position(position + shift);
             largest = largest.max(position + shift);
-            if restored_first && position == 1 && has_header(table) {
+            if restored_first && Some(position) == first_answer_table && has_header(table) {
                 add_blank_line(table);
             }
         }
@@ -455,7 +464,7 @@ fn restore(answer: &str, input: &RefineInput, dag: &Dag) -> Result<String, PlanE
     let first_header = new_positions
         .values()
         .copied()
-        .chain((largest > 0).then_some(before.len() + 1))
+        .chain(first_answer_table.map(|position| position + shift))
         .min();
     let root = doc.as_table_mut();
     for (key, item) in &sections.items {
