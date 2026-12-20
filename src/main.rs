@@ -83,10 +83,6 @@ struct Cli {
     /// Path to cache file (default: runs/run_<UTC timestamp>.jsonl)
     #[arg(long)]
     cache: Option<PathBuf>,
-
-    /// Randomness seed (not used by any node yet)
-    #[arg(long, default_value = "42")]
-    seed: u64,
 }
 
 #[derive(Debug, Subcommand)]
@@ -205,7 +201,6 @@ async fn main() -> anyhow::Result<ExitCode> {
     warn_legacy_key(&providers);
     check_run_mode(cli.replay, &cache_path, &providers)?;
     if cli.verbose {
-        eprintln!("seed: {}", cli.seed);
         eprintln!("cache: {}", cache_path.display());
     }
 

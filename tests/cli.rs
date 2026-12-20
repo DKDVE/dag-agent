@@ -283,3 +283,16 @@ fn ui_without_tui_feature_is_rejected() {
     assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
     assert!(stderr(&output).contains("tui"), "{}", stderr(&output));
 }
+
+/// `--seed` was removed (spec 06, AC6): passing it is a usage error and
+/// `--help` does not mention it.
+#[test]
+fn seed_flag_is_rejected() {
+    let output = run(&["--config", "pipeline.toml", "--validate", "--seed", "7"]);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(stderr(&output).contains("--seed"), "{}", stderr(&output));
+
+    let help = run(&["--help"]);
+    assert_eq!(help.status.code(), Some(0), "{}", stderr(&help));
+    assert!(!stdout(&help).contains("seed"), "{}", stdout(&help));
+}
