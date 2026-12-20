@@ -217,3 +217,6 @@ Same machine and `rustc` as the benchmarks. Clean build: a fresh `CARGO_TARGET_D
 | Commit | Profile | Clean release build | Release binary | Stripped (AC4) |
 |---|---|---|---|---|
 | `82498a7` (before) | default release | 261.0 s | 18,302,944 bytes | 14,120,640 bytes |
+| `cca2233` (step 3) | Decision 05.7 | 198.6 s | 7,824,968 bytes | 7,824,968 bytes (`strip = true` already strips) |
+
+Step 3's release binary replays `ci/baseline.jsonl` to `ci/expected.txt` byte for byte (AC5). The clean build was faster, not slower as Risks expected; one run each, so treat the build-time difference as unconfirmed.
