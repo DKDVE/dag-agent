@@ -5,6 +5,9 @@ on: pull_request
 permissions:
   contents: read
 
+# Every action is pinned to a full commit SHA, with its version as a comment;
+# Dependabot proposes updates (.github/dependabot.yml, spec 05, Decision 05.14).
+
 jobs:
   # The contributor's gate (spec 05, AC6) on the minimum supported Rust and
   # the latest stable, in the dev profile.
@@ -15,12 +18,12 @@ jobs:
       matrix:
         toolchain: ["1.97.1", stable]
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ matrix.toolchain }}
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # fmt, clippy, check without default features, tests and the replay diff:
       # the same script as /verify. Replays from the committed cache, so no API
       # key is needed.
@@ -41,9 +44,12 @@ jobs:
   release:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      # Pinned by SHA, so the toolchain is an input, not the branch name.
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo build --release --locked
       # Stripped size at most 10 MiB (spec 05, AC4).
       - run: |
@@ -61,7 +67,7 @@ jobs:
           diff ci/expected.txt actual.txt
       # Benchmarks (spec 00): report only. No step compares a number with a
       # threshold; setup failures and an output mismatch still fail the job.
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.13"
       - run: test -x /usr/bin/time || (sudo apt-get update && sudo apt-get install -y time)

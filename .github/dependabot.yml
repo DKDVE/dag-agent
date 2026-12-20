@@ -1,0 +1,8 @@
+# Proposes updates to the commit SHAs that pin GitHub Actions in
+# .github/workflows/ (spec 05, Decision 05.14).
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
