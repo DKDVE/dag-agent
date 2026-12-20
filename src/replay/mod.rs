@@ -481,7 +481,8 @@ impl ResponseCache {
         // Nodes of a layer store their responses concurrently. Appending each
         // line with a single write keeps them from interleaving, and a blocking
         // task finishes the write even if the node is cancelled by its timeout.
-        let written = tokio::task::spawn_blocking(move || {
+        let run = Arc::clone(&self.run);
+        tokio::task::spawn_blocking(move || {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
@@ -496,21 +497,17 @@ impl ResponseCache {
             file.write_all(&line)?;
             // With `O_APPEND` the kernel leaves the file offset at the end of
             // this write, whatever other appenders do.
-            let end = (&file).stream_position()?;
-            Ok::<_, std::io::Error>(end - len - 1)
+            let offset = (&file).stream_position()? - len - 1;
+            // Indexed in the same task as the write, so a node cancelled after
+            // the write started still has its line indexed exactly when the
+            // file holds it.
+            let mut state = lock_state(&run)?;
+            index::insert_latest(&mut state.index, index_key, Pos { offset, len });
+            state.wrote = true;
+            Ok::<_, ReplayError>(())
         })
         .await
         .map_err(std::io::Error::from)??;
-        let mut state = self.state()?;
-        index::insert_latest(
-            &mut state.index,
-            index_key,
-            Pos {
-                offset: written,
-                len,
-            },
-        );
-        state.wrote = true;
         Ok(())
     }
 }
@@ -1028,6 +1025,33 @@ mod tests {
         assert_eq!(fresh.get("seed").await?.as_deref(), Some("S"));
         let bytes = std::fs::read(&fresh.path)?;
         Ok((dir, fresh, bytes))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dropped_put_is_still_indexed() -> Result<(), ReplayError> {
+        let (_dir, cache, _) = loaded_cache().await?;
+        let response = NodeResponse::new("N");
+        {
+            let mut put = Box::pin(cache.put(test_key("new"), &response));
+            // The first poll starts the blocking write; then the node's
+            // future is dropped, as by its timeout.
+            let _ = futures::poll!(put.as_mut());
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while cache.get("new").await?.is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the dropped put's line was never indexed"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(cache.get("new").await?.as_deref(), Some("N"));
+        let text = std::fs::read_to_string(&cache.path)?;
+        assert!(
+            text.lines().any(|line| line.contains(r#""key":"new""#)),
+            "{text}"
+        );
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread")]
