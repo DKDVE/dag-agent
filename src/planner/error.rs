@@ -2,8 +2,8 @@
 
 use thiserror::Error;
 
-use crate::config::ConfigError;
-use crate::engine::NodeError;
+use dag_agent::config::ConfigError;
+use dag_agent::engine::NodeError;
 
 /// Reasons [`Planner::plan`](super::Planner::plan) gives no pipeline.
 #[derive(Debug, Error)]

@@ -2,7 +2,7 @@
 
 use thiserror::Error;
 
-use crate::config::ConfigError;
+use dag_agent::config::ConfigError;
 
 /// Reasons the terminal UI can fail to start or keep running.
 #[derive(Debug, Error)]

@@ -1,15 +1,17 @@
-//! Tests for the planner and the `plan` subcommand. None of them call an LLM.
+//! In-process tests of the planner, moved from `tests/planner.rs` (spec 06,
+//! AC7a). None of them call an LLM. The tests that run the binary are in
+//! `tests/cli.rs`.
 
 use std::collections::HashMap;
-use std::process::{Command, Output};
 
 use async_trait::async_trait;
 use dag_agent::config::{ConfigError, Dag, NodeSpec};
 use dag_agent::engine::{NodeError, NodeExecutor, NodeResponse};
 use dag_agent::nodes::MockNodeExecutor;
-use dag_agent::planner::Planner;
 use dag_agent::replay::{CachedExecutor, ResponseCache};
 use dag_agent::state::RunContext;
+
+use super::Planner;
 
 const GOAL: &str = "Summarize a research paper and write a blog post";
 
@@ -163,32 +165,4 @@ async fn document_goal_yields_no_placeholders() {
     let preamble = &dag.nodes[0].agent.preamble;
     assert!(preamble.contains("attached research paper"), "{preamble}");
     assert!(!preamble.contains("INSERT"), "{preamble}");
-}
-
-/// Runs the binary in an empty directory without an API key.
-fn run(args: &[&str]) -> Output {
-    let dir = tempfile::tempdir().unwrap();
-    Command::new(env!("CARGO_BIN_EXE_dag-agent"))
-        .args(args)
-        .current_dir(dir.path())
-        .env_remove("FREELLMAPI_API_KEY")
-        .env_remove("DAG_AGENT_API_KEY")
-        .env_remove("DAG_AGENT_BASE_URL")
-        .output()
-        .unwrap()
-}
-
-#[test]
-fn plan_needs_an_api_key_but_no_config() {
-    let output = run(&["plan", GOAL, "--dry-run"]);
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert_eq!(output.status.code(), Some(1), "{stderr}");
-    assert!(stderr.contains("DAG_AGENT_API_KEY not set"), "{stderr}");
-}
-
-#[test]
-fn plan_usage_errors_are_rejected() {
-    for args in [&["plan"][..], &["--config", "a.toml", "plan", GOAL], &[]] {
-        assert_eq!(run(args).status.code(), Some(2), "{args:?}");
-    }
 }

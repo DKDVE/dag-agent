@@ -10,7 +10,7 @@ use ratatui::widgets::{Block, Paragraph};
 use ratatui::Frame;
 
 use super::{App, Mode, NodeRun, NodeStatus, RunResult};
-use crate::config::NodeSpec;
+use dag_agent::config::NodeSpec;
 
 const KEYS: &str =
     "r run  R replay  v plan  d diff  e edit  ↑↓ node  j/k PgUp/PgDn scroll  Esc back  q quit";
@@ -386,7 +386,7 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AgentSpec, NodeBudget};
+    use dag_agent::config::{AgentSpec, NodeBudget};
 
     fn node(id: &str, inputs: &[&str]) -> NodeSpec {
         NodeSpec {

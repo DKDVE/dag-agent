@@ -8,11 +8,11 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
-use crate::config::NodeSpec;
-use crate::engine::{self, EngineError, NodeError, NodeExecutor, NodeResponse};
-use crate::nodes::user_message;
-use crate::replay::{CachedExecutor, ResponseCache};
-use crate::state::RunContext;
+use dag_agent::config::NodeSpec;
+use dag_agent::engine::{self, EngineError, NodeError, NodeExecutor, NodeResponse};
+use dag_agent::nodes::user_message;
+use dag_agent::replay::{CachedExecutor, ResponseCache};
+use dag_agent::state::RunContext;
 
 /// A change in the state of a run.
 #[derive(Debug)]

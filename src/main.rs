@@ -24,16 +24,20 @@ use dag_agent::nodes::{
     FailoverEvent, KeyLookup, Provider, ProviderSet, RetryEvent, RetryObserver, RigNodeExecutor,
     API_KEY_VAR, LEGACY_API_KEY_VAR,
 };
-use dag_agent::planner::{
+use dag_agent::replay::{CachedExecutor, ResponseCache};
+use dag_agent::state::RunContext;
+
+use crate::planner::{
     InvalidAttempt, PlanError, PlanRequest, Planner, RefineInput, DEFAULT_MAX_REPAIRS, MAX_NODES,
     MAX_REPAIRS,
 };
-use dag_agent::replay::{CachedExecutor, ResponseCache};
-use dag_agent::state::RunContext;
 #[cfg(feature = "tui")]
-use dag_agent::ui::{self, UiOptions};
+use crate::ui::UiOptions;
 
 mod diff;
+mod planner;
+#[cfg(feature = "tui")]
+mod ui;
 
 /// Runs a pipeline of LLM agents described by a TOML file.
 #[derive(Debug, Parser)]
@@ -83,10 +87,6 @@ struct Cli {
     /// Path to cache file (default: runs/run_<UTC timestamp>.jsonl)
     #[arg(long)]
     cache: Option<PathBuf>,
-
-    /// Randomness seed (not used by any node yet)
-    #[arg(long, default_value = "42")]
-    seed: u64,
 }
 
 #[derive(Debug, Subcommand)]
@@ -205,7 +205,6 @@ async fn main() -> anyhow::Result<ExitCode> {
     warn_legacy_key(&providers);
     check_run_mode(cli.replay, &cache_path, &providers)?;
     if cli.verbose {
-        eprintln!("seed: {}", cli.seed);
         eprintln!("cache: {}", cache_path.display());
     }
 

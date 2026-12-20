@@ -1,4 +1,5 @@
-//! Tests of the `--validate`, `--diff` and `--input` flags, run against the built binary.
+//! Tests of the `--validate`, `--diff` and `--input` flags and of `plan`'s usage
+//! errors, run against the built binary.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -282,4 +283,49 @@ fn ui_without_tui_feature_is_rejected() {
     let output = run(&["--config", "pipeline.toml", "--ui"]);
     assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
     assert!(stderr(&output).contains("tui"), "{}", stderr(&output));
+}
+
+/// `--seed` was removed (spec 06, AC6): passing it is a usage error and
+/// `--help` does not mention it.
+#[test]
+fn seed_flag_is_rejected() {
+    let output = run(&["--config", "pipeline.toml", "--validate", "--seed", "7"]);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(stderr(&output).contains("--seed"), "{}", stderr(&output));
+
+    let help = run(&["--help"]);
+    assert_eq!(help.status.code(), Some(0), "{}", stderr(&help));
+    assert!(!stdout(&help).contains("seed"), "{}", stdout(&help));
+}
+
+/// A goal for the `plan` subcommand.
+const GOAL: &str = "Summarize a research paper and write a blog post";
+
+/// Runs the binary in an empty directory without an API key. Moved with the
+/// two `plan` tests below from `tests/planner.rs` (spec 06, AC7a).
+fn run_in_empty_dir(args: &[&str]) -> Output {
+    let dir = tempfile::tempdir().unwrap();
+    Command::new(env!("CARGO_BIN_EXE_dag-agent"))
+        .args(args)
+        .current_dir(dir.path())
+        .env_remove("FREELLMAPI_API_KEY")
+        .env_remove("DAG_AGENT_API_KEY")
+        .env_remove("DAG_AGENT_BASE_URL")
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn plan_needs_an_api_key_but_no_config() {
+    let output = run_in_empty_dir(&["plan", GOAL, "--dry-run"]);
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("DAG_AGENT_API_KEY not set"), "{stderr}");
+}
+
+#[test]
+fn plan_usage_errors_are_rejected() {
+    for args in [&["plan"][..], &["--config", "a.toml", "plan", GOAL], &[]] {
+        assert_eq!(run_in_empty_dir(args).status.code(), Some(2), "{args:?}");
+    }
 }

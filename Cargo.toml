@@ -4,8 +4,22 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.97.1"
 license = "MIT"
-# Benchmark baselines are for this repository only, not the published crate.
-exclude = ["/bench/"]
+description = "Deterministic multi-agent DAG runtime for LLM pipelines, with byte-identical replay"
+repository = "https://github.com/DKDVE/dag-agent"
+readme = "README.md"
+keywords = ["llm", "agent", "dag", "pipeline", "replay"]
+categories = ["command-line-utilities", "development-tools"]
+# An allow-list, so a new top-level directory (ci/, docs/, bench/, …) never
+# lands in the published crate by accident (spec 06, Decision 06.6). Tests
+# and benches run from the repository.
+include = [
+    "/src/**/*.rs",
+    "/Cargo.toml",
+    "/Cargo.lock",
+    "/README.md",
+    "/LICENSE",
+    "/pipeline.toml",
+]
 
 [dependencies]
 rig = "0.47"
@@ -41,13 +55,8 @@ tempfile = "3.27"
 
 [features]
 default = ["tui"]
-# The interactive terminal UI (`--ui`) and `dag_agent::ui`.
+# The interactive terminal UI (`--ui`).
 tui = ["dep:ratatui", "dep:crossterm", "dep:ascii-dag"]
-
-# Drives the terminal UI, so it needs the `tui` feature.
-[[test]]
-name = "ui"
-required-features = ["tui"]
 
 [[bench]]
 name = "core"

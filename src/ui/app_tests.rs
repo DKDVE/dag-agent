@@ -1,4 +1,5 @@
-//! Tests that drive the terminal UI on ratatui's headless backend.
+//! Tests that drive the terminal UI on ratatui's headless backend, moved
+//! from `tests/ui.rs` (spec 06, AC7a).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -11,11 +12,12 @@ use dag_agent::config::{Dag, NodeSpec};
 use dag_agent::engine::{NodeError, NodeExecutor, NodeResponse};
 use dag_agent::replay::ResponseCache;
 use dag_agent::state::RunContext;
-use dag_agent::ui::{step, App, Mode};
 use ratatui::backend::TestBackend;
 use ratatui::style::Color;
 use ratatui::Terminal;
 use tokio::sync::Semaphore;
+
+use super::{step, App, Mode};
 
 /// Returns `<id> output <call number>`, once the test adds a permit.
 struct GatedExecutor {
