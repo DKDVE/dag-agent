@@ -1,7 +1,7 @@
 # 05 — Toolchain and build hygiene
 
-**Status:** Plan approved
-**Backlog item:** 05 · **Depends on:** 00's criterion benchmarks, for AC9 only (00's README numbers in turn wait for this item, Decision 00.5)
+**Status:** Done
+**Backlog item:** 05 · **Depends on:** 00's criterion benchmarks, for AC9 only — met: item 00 is `Done` and `benches/core.rs` exists (Decision 05.13) (00's README numbers in turn wait for this item, Decision 00.5)
 
 ## What
 
@@ -40,15 +40,15 @@ Specific and measurable: release-profile settings (LTO, `strip`, `codegen-units`
 
 ## Acceptance criteria
 
-- [ ] AC1 — `Cargo.toml` declares `rust-version = "1.97.1"`, equal to the highest `rust-version` in the dependency graph, and the repo has no `rust-toolchain.toml`. (checked by: `cargo metadata --format-version 1 --no-deps | jq -r '.packages[0].rust_version'` prints `1.97.1`, the same value as the dependency-graph command in Why; `test ! -e rust-toolchain.toml && test ! -e rust-toolchain`)
-- [ ] AC2 — Every entry under `[dependencies]` and `[dev-dependencies]` names at least major.minor (no bare `"1"`), and the build resolves the same versions as the current `Cargo.lock`. (checked by: `cargo metadata --format-version 1 --no-deps | jq -r '.packages[0].dependencies[].req' | grep -E '^\^?[0-9]+$'` prints nothing (today it prints 8 lines); `cargo build --locked` exits 0)
-- [ ] AC3 — The full gate passes locally: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, and the CI replay diff. (checked by: `/verify`, i.e. `.claude/scripts/verify.sh`, exit code 0)
-- [ ] AC4 — The stripped release binary for x86_64 Linux, built from a clean checkout of the same commit, is at most 10,485,760 bytes (10 MiB), down from 13,700,080 bytes stripped today. (checked by: `cargo build --release && strip -o "$T" target/release/dag-agent && stat -c %s "$T"` with `T=$(mktemp)`, on an x86_64 Linux machine, prints a number ≤ 10485760; the same check runs in CI as the size step)
-- [ ] AC5 — The release binary still behaves the same: a `--replay` of `ci/baseline.jsonl` prints `ci/expected.txt` byte for byte. (checked by: `cargo run --release -- --config pipeline.toml --replay --cache ci/baseline.jsonl | diff ci/expected.txt -`)
-- [ ] AC6 — CI runs on every pull request, on two toolchains: exactly 1.97.1 and the latest stable. On each, it runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` in the dev profile, plus the replay diff. The release profile is built in exactly one job, which checks AC4's size limit and runs the replay diff with that release binary. (checked by: the CI log of a pull request shows each step passing on both toolchains and exactly one job compiling with `--release`; manually, a pull request with a deliberate fmt error fails CI)
-- [ ] AC7 — The `tui` feature exists and is on by default. `cargo build --no-default-features` succeeds and pulls in neither `ratatui` nor `crossterm`; the default build keeps `--ui` working. Without the feature, `--ui` is a usage error with exit code 2. (checked by: `cargo tree -e normal --no-default-features | grep -cE '(ratatui|crossterm) v'` prints `0`; `cargo build --no-default-features` exits 0; existing TUI tests pass with default features; `tests/cli.rs::ui_without_tui_feature_is_rejected` run with `--no-default-features`)
-- [ ] AC8 — The release profile does not set `panic = "abort"`. (checked by: `grep -n 'panic *= *"abort"' Cargo.toml` prints nothing)
-- [ ] AC9 — `Cargo.toml` has a `[profile.release]` with `lto = "fat"`, `codegen-units = 1`, `strip = true` and `opt-level = "s"` (Decision 05.7). Item 00's criterion benchmarks (AC1 of item 00) run on this release profile, and their results (median per benchmark, machine, commit and `rustc --version`) are recorded in this spec's "Release-profile benchmarks" section, committed with the item, so the cost of `opt-level = "s"` on CPU-bound paths is visible. (checked by: `grep -A5 '^\[profile.release\]' Cargo.toml` shows the four settings; `cargo bench` exits 0; `grep` in this spec's "Release-profile benchmarks" section finds each benchmark ID that item 00's How defines for its AC1 benchmarks)
+- [x] AC1 — `Cargo.toml` declares `rust-version = "1.97.1"`, equal to the highest `rust-version` in the dependency graph, and the repo has no `rust-toolchain.toml`. (checked by: `cargo metadata --format-version 1 --no-deps | jq -r '.packages[0].rust_version'` prints `1.97.1`, the same value as the dependency-graph command in Why; `test ! -e rust-toolchain.toml && test ! -e rust-toolchain`) — **Proven by:** `cargo metadata … '.packages[0].rust_version'` prints `1.97.1`; no `rust-toolchain(.toml)`; the full gate passes on Rust 1.97.1 (Measurements, step 6). Commit `0046678`.
+- [x] AC2 — Every entry under `[dependencies]` and `[dev-dependencies]` names at least major.minor (no bare `"1"`), and the build resolves the same versions as the current `Cargo.lock`. (checked by: `cargo metadata --format-version 1 --no-deps | jq -r '.packages[0].dependencies[].req' | grep -E '^\^?[0-9]+$'` prints nothing (today it prints 8 lines); `cargo build --locked` exits 0) — **Proven by:** the `jq … | grep -E '^\^?[0-9]+$'` command prints nothing; `cargo build --locked` exits 0 and `git diff master -- Cargo.lock` is empty. Commit `0046678`.
+- [x] AC3 — The full gate passes locally: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, and the CI replay diff. (checked by: `/verify`, i.e. `.claude/scripts/verify.sh`, exit code 0) — **Proven by:** `bash .claude/scripts/verify.sh` exits 0 on `5f4cae5` and later (fmt, clippy, check without default features, tests, CI replay).
+- [x] AC4 — The stripped release binary for x86_64 Linux, built from a clean checkout of the same commit, is at most 10,485,760 bytes (10 MiB), down from 13,700,080 bytes stripped today. (checked by: `cargo build --release && strip -o "$T" target/release/dag-agent && stat -c %s "$T"` with `T=$(mktemp)`, on an x86_64 Linux machine, prints a number ≤ 10485760; the same check runs in CI as the size step) — **Proven by:** 7,824,968 bytes stripped (≤ 10,485,760), from a clean `CARGO_TARGET_DIR` at `cca2233`, and the same size at `ff9dc23` with the `tui` gate (Measurements). CI's `release` job repeats the check.
+- [x] AC5 — The release binary still behaves the same: a `--replay` of `ci/baseline.jsonl` prints `ci/expected.txt` byte for byte. (checked by: `cargo run --release -- --config pipeline.toml --replay --cache ci/baseline.jsonl | diff ci/expected.txt -`) — **Proven by:** step 3's and step 4's release binaries replay `ci/baseline.jsonl` to `ci/expected.txt` with an empty `diff`.
+- [x] AC6 — CI runs on every pull request, on two toolchains: exactly 1.97.1 and the latest stable. On each, it runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` in the dev profile, plus the replay diff. The release profile is built in exactly one job, which checks AC4's size limit and runs the replay diff with that release binary. (checked by: the CI log of a pull request shows each step passing on both toolchains and exactly one job compiling with `--release`; manually, a pull request with a deliberate fmt error fails CI) — **Proven by:** pull request [DKDVE/dag-agent#11](https://github.com/DKDVE/dag-agent/pull/11) at `b4b1d67` passed `check (1.97.1)`, `check (stable)` and `release` ([run 50608095983](https://github.com/DKDVE/dag-agent/actions/runs/50608095983)); only `release` builds with `--release`. The deliberate-failure pull request [DKDVE/dag-agent#12](https://github.com/DKDVE/dag-agent/pull/12) failed both `check` jobs at "cargo fmt --check" ([run 50610038510](https://github.com/DKDVE/dag-agent/actions/runs/50610038510)). Decision 05.9.
+- [x] AC7 — The `tui` feature exists and is on by default. `cargo build --no-default-features` succeeds and pulls in neither `ratatui` nor `crossterm`; the default build keeps `--ui` working. Without the feature, `--ui` is a usage error with exit code 2. (checked by: `cargo tree -e normal --no-default-features | grep -cE '(ratatui|crossterm) v'` prints `0`; `cargo build --no-default-features` exits 0; existing TUI tests pass with default features; `tests/cli.rs::ui_without_tui_feature_is_rejected` run with `--no-default-features`) — **Proven by:** `tests/cli.rs::ui_without_tui_feature_is_rejected` passes under `cargo test --no-default-features` (exit 2, stderr names `tui`); `cargo tree -e normal --no-default-features` counts 0 with the AC's grep and 0 with the stricter `(ratatui|crossterm|ascii-dag) v` grep CI uses (5 with default features); `cargo build --no-default-features` exits 0; `tests/ui.rs` and `per_node_hashing::tui::*` pass with default features. Commit `ff9dc23`.
+- [x] AC8 — The release profile does not set `panic = "abort"`. (checked by: `grep -n 'panic *= *"abort"' Cargo.toml` prints nothing) — **Proven by:** `grep -n 'panic *= *"abort"' Cargo.toml` prints nothing. Commit `cca2233`.
+- [x] AC9 — `Cargo.toml` has a `[profile.release]` with `lto = "fat"`, `codegen-units = 1`, `strip = true` and `opt-level = "s"` (Decision 05.7). Item 00's criterion benchmarks (AC1 of item 00) run on this release profile, and their results (median per benchmark, machine, commit and `rustc --version`) are recorded in this spec's "Release-profile benchmarks" section, committed with the item, so the cost of `opt-level = "s"` on CPU-bound paths is visible. (checked by: `grep -A5 '^\[profile.release\]' Cargo.toml` shows the four settings; `cargo bench` exits 0; `grep` in this spec's "Release-profile benchmarks" section finds each benchmark ID that item 00's How defines for its AC1 benchmarks) — **Proven by:** `grep -A5 '^\[profile.release\]' Cargo.toml` shows the four settings; `cargo bench --locked --bench core` exits 0; every benchmark ID is in "Release-profile benchmarks" with before and after medians.
 
 ## Constraints from CLAUDE.md
 
@@ -61,7 +61,7 @@ Specific and measurable: release-profile settings (LTO, `strip`, `codegen-units`
 
 - LTO and `codegen-units = 1` slow down release builds. Containment (Decision 05.4): tests and clippy use the dev profile, and CI builds release only once, for the size check, reusing that binary for the release replay diff.
 - CI's replay diff today uses `cargo run --release` (`.github/workflows/dag-agent.yml:15`), and items 01, 02, 03 and 07 cite that command in their acceptance criteria. Their command still works; only where CI runs it changes.
-- The 17,743,272 and 13,700,080 byte figures in Why were taken from an existing build, not a fresh one; the How must re-measure from a clean build before claiming AC4. Decision 05.7's figures were measured from master `f00bb00`. The 3.1 ms replay median mostly measures start-up (item 00, Risks), which is why AC9 adds the CPU-bound benchmarks. Intended order: item 00's benchmarks land, then this item, then item 00's README numbers (Decision 00.5). The 10 MiB target needs about 23 % off today's stripped size. Measured on 2026-12-18 (Decision 05.7): fat LTO, one codegen unit and `strip` alone gave 10,811,168 bytes, over the limit; adding `opt-level = "s"` gave 7,601,768 bytes. AC9's benchmarks guard against `opt-level = "s"` costing CPU-bound speed unnoticed. Item 00's benchmarks must exist before AC9 can be checked.
+- The 17,743,272 and 13,700,080 byte figures in Why were taken from an existing build, not a fresh one; the How must re-measure from a clean build before claiming AC4. Decision 05.7's figures were measured from master `f00bb00`. The 3.1 ms replay median mostly measures start-up (item 00, Risks), which is why AC9 adds the CPU-bound benchmarks. Intended order: item 00's benchmarks land, then this item, then item 00's README numbers (Decision 00.5). The 10 MiB target needs about 23 % off today's stripped size. Measured on 2026-12-18 (Decision 05.7): fat LTO, one codegen unit and `strip` alone gave 10,811,168 bytes, over the limit; adding `opt-level = "s"` gave 7,601,768 bytes. AC9's benchmarks guard against `opt-level = "s"` costing CPU-bound speed unnoticed. Item 00's benchmarks must exist before AC9 can be checked (met: item 00 is `Done`, Decision 05.13).
 - New clippy lints on the latest stable can fail CI with `-D warnings` without any change to the code. That is the intended signal, but it can arrive on an unrelated pull request.
 - Minor-version pins that are *lower* than what `Cargo.lock` resolves are harmless; pins that are *higher* would force upgrades. AC2 guards this.
 - Making the TUI optional touches `src/lib.rs:9` (`pub mod ui`) and `src/main.rs:29` (`use dag_agent::ui`), so both need `#[cfg(feature = "tui")]`. Item 06 later moves `ui` into the binary crate (its Decision R3); the `tui` feature gate moves with it.
@@ -83,6 +83,9 @@ Recorded from the person's answers on 2026-12-18.
 - **05.9 AC6 (2026-12-20):** AC6 is ticked after the pull request's CI run, as with item 00.
 - **05.10 Build without the TUI in `/verify` (2026-12-20):** `.claude/scripts/verify.sh` gets `cargo check --no-default-features --all-targets` as its own step. Clippy and tests without default features stay in CI only. The README note says so.
 - **05.11 CI cache (2026-12-20):** the workflow does not cache cargo builds today (`.github/workflows/dag-agent.yml:11-27` has no cache step), so each job gets `Swatinem/rust-cache`.
+- **05.12 Strict shell in check steps (approved 2026-12-20, for the build):** every workflow step that checks size or greps output starts with `set -euo pipefail`, so a failing command can never let the check pass. The `! grep` form is replaced, because `set -e` ignores a command negated with `!` and `!` also turns a grep error (exit 2) into success: the step accepts only grep's "no match" exit 1 (`rc=0; grep -qE '…' tree.txt || rc=$?; test "$rc" -eq 1`).
+- **05.13 Item 00 dependency (2026-12-20):** item 00 is `Done`, so the AC9 dependency on its benchmarks is met.
+- **05.14 Actions pinned by commit SHA (approved 2026-12-20, after the build):** every `uses:` in `.github/workflows/` names a full 40-character commit SHA, with the version as a trailing comment, and `.github/dependabot.yml` has a weekly `github-actions` update so the SHAs get proposed updates. Each action stays on its current major version: the pinned SHA is the latest release of that major, which is also the commit the moving major tag pointed at on 2026-12-20 (`git ls-remote`), so CI runs the same code as before. `actions/checkout` `11d5960a326750d5838078e36cf38b85af677262` (v4.4.0); `dtolnay/rust-toolchain` `d915a31d3cb64096b97269d1c7dd6373c82e7d31` (v1, the same commit as its `master` branch; the repo has no other tags); `Swatinem/rust-cache` `d1527c8f67ef9af357290475d4af4b0fab8f12e0` (v2.9.3); `actions/setup-python` `a26af69be951a213d495a4c3e4e4022e16d87065` (v5.6.0). Newer majors (checkout v7, setup-python v7) are left for Dependabot to propose. Since a SHA pin no longer picks the toolchain by branch name (`@stable`), the `release` job passes `toolchain: stable` as an input.
 
 ## Open questions
 
@@ -90,7 +93,19 @@ Recorded from the person's answers on 2026-12-18.
 
 ## Release-profile benchmarks
 
-Empty until this item is built (AC9).
+`env -u FREELLMAPI_API_KEY -u DAG_AGENT_API_KEY cargo bench --locked --bench core`, criterion's median point estimate (`target/criterion/<id>/new/estimates.json`, `median.point_estimate`). Machine: Intel Core i5-10300H, 8 threads, 7 GiB RAM, WSL2 Linux 6.6.87.2, x86_64. `rustc 1.100.1 (20ddd0171 2026-11-25)`.
+
+| Benchmark | Before: default release profile, commit `82498a7` | After: Decision 05.7 profile, commit `5f4cae5` |
+|---|---|---|
+| `topological_sort` | 525.1 ns | 445.5 ns |
+| `cache_key` | 2,630.9 ns | 2,673.5 ns |
+| `replay_pipeline` | 352.9 µs | 210.7 µs |
+| `cache_lookup_1000/last` | 584.1 µs | 588.9 µs |
+| `cache_lookup_1000/first` | 890.9 µs | 707.0 µs |
+| `cache_lookup_1000_v1/last` | 1,140.6 µs | 941.9 µs |
+| `cache_lookup_1000_v1/first` | 1,704.2 µs | 1,544.0 µs |
+
+One criterion run per profile on a WSL2 laptop, so differences of a few per cent are within noise. No benchmark got measurably slower with `opt-level = "s"`: `cache_key` is within 2 %, and `replay_pipeline` and the cache lookups were faster, which fat LTO across crates can explain but this run does not prove.
 
 ## How
 
@@ -136,11 +151,11 @@ No `panic` key, so the default `unwind` stays (Decision 05.3). `[profile.bench]`
 
 **5. CI (AC4, AC6; Decisions 05.4, 05.6).** `.github/workflows/dag-agent.yml` keeps `on: pull_request` and `permissions: contents: read`, and gets two jobs:
 
-- `check`, a matrix over `toolchain: ["1.97.1", stable]`, `fail-fast: false`. Steps: checkout; `dtolnay/rust-toolchain@master` with `toolchain: ${{ matrix.toolchain }}` and `components: rustfmt, clippy`; `Swatinem/rust-cache@v2` (keyed per toolchain by default) to contain build time (Decision 05.11); then
+- `check`, a matrix over `toolchain: ["1.97.1", stable]`, `fail-fast: false`. Steps: checkout; `dtolnay/rust-toolchain` (pinned by SHA, Decision 05.14) with `toolchain: ${{ matrix.toolchain }}` and `components: rustfmt, clippy`; `Swatinem/rust-cache` v2 (keyed per toolchain by default) to contain build time (Decision 05.11); then
   1. `VERIFY_CARGO_FLAGS=--locked bash .claude/scripts/verify.sh`. This is the contributor's `/verify` itself (fmt, clippy, tests, the new `cargo check --no-default-features --all-targets` step, replay diff on the dev build), so the common gate cannot drift apart, and `--locked` fails on lockfile drift (AC2). CI also runs clippy and tests without default features (below), which `/verify` does not (Decision 05.10).
   2. `cargo clippy --locked --no-default-features --all-targets -- -D warnings` and `cargo test --locked --no-default-features --quiet` (AC7: the build without the TUI compiles, lints and runs `ui_without_tui_feature_is_rejected`).
-  3. `cargo tree --locked -e normal --no-default-features > tree.txt` as its own step, then `! grep -E '(ratatui|crossterm|ascii-dag) v' tree.txt` (AC7). Two steps, so a failing `cargo tree` fails the job instead of being turned into a pass by `!`.
-- `release`, stable only, the one job that compiles with `--release` (Decision 05.6). Steps: checkout; `dtolnay/rust-toolchain@stable`; `Swatinem/rust-cache@v2`; `cargo build --release --locked`; the size step `T=$(mktemp) && strip -o "$T" target/release/dag-agent && size=$(stat -c %s "$T") && echo "stripped release binary: $size bytes" >> "$GITHUB_STEP_SUMMARY" && test "$size" -le 10485760` (AC4); the replay and diff, running the binary just built directly (`target/release/dag-agent --config pipeline.toml --replay --cache ci/baseline.jsonl > actual.txt`, then `diff ci/expected.txt actual.txt`), so no second build can happen (AC5; the `cargo run --release` form other specs cite gives the same output); then all of item 00's steps (`actions/setup-python`, the `/usr/bin/time` install, the three `bench/compare.py` runs and the `if: always()` summary step, `.github/workflows/dag-agent.yml:17-27`), moved here unchanged, which already read `target/release/dag-agent` and never call cargo (`bench/compare.py:121-127`).
+  3. `cargo tree --locked -e normal --no-default-features > tree.txt` as its own step, then a step starting with `set -euo pipefail` that passes only on grep's "no match" exit code: `rc=0; grep -qE '(ratatui|crossterm|ascii-dag) v' tree.txt || rc=$?; test "$rc" -eq 1` (AC7; Decision 05.12). Two steps, so a failing `cargo tree` fails the job, and neither a match nor a grep error can pass.
+- `release`, stable only, the one job that compiles with `--release` (Decision 05.6). Steps: checkout; `dtolnay/rust-toolchain` with `toolchain: stable`; `Swatinem/rust-cache` v2; `cargo build --release --locked`; the size step `set -euo pipefail; T=$(mktemp) && strip -o "$T" target/release/dag-agent && size=$(stat -c %s "$T") && echo "stripped release binary: $size bytes" >> "$GITHUB_STEP_SUMMARY" && test "$size" -le 10485760` (AC4); the replay and diff, running the binary just built directly (`target/release/dag-agent --config pipeline.toml --replay --cache ci/baseline.jsonl > actual.txt`, then `diff ci/expected.txt actual.txt`), so no second build can happen (AC5; the `cargo run --release` form other specs cite gives the same output); then all of item 00's steps (`actions/setup-python`, the `/usr/bin/time` install, the three `bench/compare.py` runs and the `if: always()` summary step, `.github/workflows/dag-agent.yml:17-27`), moved here unchanged, which already read `target/release/dag-agent` and never call cargo (`bench/compare.py:121-127`).
 
   This answers Open question 1: item 00's comparison steps run in the `release` job and reuse its binary, and `cargo bench` does not run in CI (AC9's numbers are recorded in this spec from a local run), so exactly one job compiles the release profile. The `check` job's `cargo test` does not build `benches/core.rs` (bench targets default to `test = false`), and its `clippy --all-targets` checks benches in the dev/test profile, not release.
 
@@ -154,7 +169,8 @@ No `panic` key, so the default `unwind` stays (Decision 05.3). `[profile.bench]`
 - `src/lib.rs`, `src/main.rs`: `tui` gates and `reject_ui_without_tui`.
 - `src/nodes/mod.rs`: the `user_message` re-export gated behind `tui`.
 - `tests/cli.rs`: new test. `tests/per_node_hashing.rs`: TUI tests moved into a gated module.
-- `.github/workflows/dag-agent.yml`: rewritten as above.
+- `.github/workflows/dag-agent.yml`: rewritten as above; every action pinned by commit SHA (Decision 05.14).
+- `.github/dependabot.yml`: new, weekly `github-actions` updates (Decision 05.14).
 - `.claude/scripts/verify.sh`: one new step.
 - `README.md`: badge and two lines.
 - This spec: measurements, benchmarks, ticks.
@@ -200,4 +216,14 @@ Branch `feat/05-toolchain-build-hygiene` from `master`. Each step ends with `car
 
 ### Measurements
 
-Empty until the build (steps 1, 3, 4).
+Same machine and `rustc` as the benchmarks. Clean build: a fresh `CARGO_TARGET_DIR`, `/usr/bin/time -f '%e s' cargo build --release --locked`. Stripped size: AC4's command.
+
+| Commit | Profile | Clean release build | Release binary | Stripped (AC4) |
+|---|---|---|---|---|
+| `82498a7` (before) | default release | 261.0 s | 18,302,944 bytes | 14,120,640 bytes |
+| `cca2233` (step 3) | Decision 05.7 | 198.6 s | 7,824,968 bytes | 7,824,968 bytes (`strip = true` already strips) |
+| `ff9dc23` (step 4, default features) | Decision 05.7 | not timed (incremental) | 7,824,968 bytes | 7,824,968 bytes |
+
+Step 6, on `rustc 1.97.1 (8bab26f4f 2026-07-14)` at `5f4cae5`: `RUSTUP_TOOLCHAIN=1.97.1 VERIFY_CARGO_FLAGS=--locked bash .claude/scripts/verify.sh` passed every step, `cargo clippy --locked --no-default-features --all-targets -- -D warnings` exited 0, and `cargo test --locked --no-default-features` passed 246 tests; nothing needed fixing.
+
+Step 3's release binary replays `ci/baseline.jsonl` to `ci/expected.txt` byte for byte (AC5). The clean build was faster, not slower as Risks expected; one run each, so treat the build-time difference as unconfirmed.

@@ -40,7 +40,7 @@ Items are worked on in this order. The backlog, with evidence from the code, is 
 | 02 | Configurable provider, retries and backoff | [02-provider-config-retries.md](02-provider-config-retries.md) | Done |
 | 03 | Multi-provider failover | [03-multi-provider-failover.md](03-multi-provider-failover.md) | Done |
 | 04 | Iterative plan refinement | [04-iterative-plan-refinement.md](04-iterative-plan-refinement.md) | Done |
-| 05 | Toolchain and build hygiene | [05-toolchain-build-hygiene.md](05-toolchain-build-hygiene.md) | Plan approved |
+| 05 | Toolchain and build hygiene | [05-toolchain-build-hygiene.md](05-toolchain-build-hygiene.md) | Done |
 | 08 | Load the cache once (in-memory index) | — | Not started |
 | 00b | README numbers (after 05) | [00-why-rust-benchmarks.md](00-why-rust-benchmarks.md) (AC5, second half; Decision 00.10) | Approved |
 | 06 | `cargo publish` readiness | [06-cargo-publish-readiness.md](06-cargo-publish-readiness.md) | Approved |

@@ -273,3 +273,13 @@ fn missing_key_error_names_new_variable() {
         "{stderr}"
     );
 }
+
+/// Without the `tui` feature, `--ui` is a usage error (spec 05, AC7). Run with
+/// `cargo test --no-default-features --test cli`.
+#[cfg(not(feature = "tui"))]
+#[test]
+fn ui_without_tui_feature_is_rejected() {
+    let output = run(&["--config", "pipeline.toml", "--ui"]);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(stderr(&output).contains("tui"), "{}", stderr(&output));
+}

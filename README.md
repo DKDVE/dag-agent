@@ -4,7 +4,7 @@
 
 **Describe a goal → get a validated pipeline → run it → replay it byte-identical → diff two runs in CI.**
 
-![Rust 1.97+](https://img.shields.io/badge/rust-1.97%2B-orange?logo=rust)
+![Rust 1.97.1+](https://img.shields.io/badge/rust-1.97.1%2B-orange?logo=rust)
 ![Tests: 98 passing](https://img.shields.io/badge/tests-98%20passing-brightgreen)
 ![Clippy: clean](https://img.shields.io/badge/clippy-clean-brightgreen)
 ![Unsafe: zero](https://img.shields.io/badge/unsafe-zero-blue)
@@ -40,6 +40,8 @@ git clone https://github.com/DKDVE/dag-agent.git
 cd dag-agent
 cargo build --release
 ```
+
+`cargo build --release --no-default-features` builds without the terminal UI (the `tui` feature), so `ratatui`, `crossterm` and `ascii-dag` are not compiled and `--ui` is rejected. `/verify` checks that this build compiles; CI also lints and tests it with `cargo clippy --no-default-features --all-targets -- -D warnings` and `cargo test --no-default-features`.
 
 ### Define a Pipeline
 

@@ -11,6 +11,10 @@ use std::sync::Arc;
 use anyhow::{ensure, Context};
 use async_trait::async_trait;
 use chrono::Utc;
+#[cfg(not(feature = "tui"))]
+use clap::error::ErrorKind;
+#[cfg(not(feature = "tui"))]
+use clap::CommandFactory;
 use clap::{Args, Parser, Subcommand};
 use sha2::{Digest, Sha256};
 
@@ -26,6 +30,7 @@ use dag_agent::planner::{
 };
 use dag_agent::replay::{CachedExecutor, ResponseCache};
 use dag_agent::state::RunContext;
+#[cfg(feature = "tui")]
 use dag_agent::ui::{self, UiOptions};
 
 mod diff;
@@ -60,6 +65,7 @@ struct Cli {
 
     /// Open the interactive terminal UI instead of running once
     #[arg(long, conflicts_with_all = ["replay", "verbose"])]
+    #[cfg_attr(not(feature = "tui"), arg(hide = true))]
     ui: bool,
 
     /// Use response cache (offline re-run)
@@ -125,12 +131,29 @@ struct PlanArgs {
     cache: Option<PathBuf>,
 }
 
+/// Exits with a usage error (code 2) if `--ui` was given to a binary built
+/// without the `tui` feature.
+#[cfg(not(feature = "tui"))]
+fn reject_ui_without_tui(cli: &Cli) {
+    if cli.ui {
+        Cli::command()
+            .error(
+                ErrorKind::InvalidValue,
+                "--ui needs the `tui` feature; this binary was built without it \
+                 (rebuild with default features)",
+            )
+            .exit();
+    }
+}
+
 /// Where `plan` saves the pipeline when `--output` is not given.
 const DEFAULT_PLAN_OUTPUT: &str = "generated.toml";
 
 #[tokio::main]
 async fn main() -> anyhow::Result<ExitCode> {
     let cli = Cli::parse();
+    #[cfg(not(feature = "tui"))]
+    reject_ui_without_tui(&cli);
     if let Some(Command::Plan(args)) = cli.command {
         plan(args).await?;
         return Ok(ExitCode::SUCCESS);
@@ -158,6 +181,7 @@ async fn main() -> anyhow::Result<ExitCode> {
     // deprecation warning stay visible.
     let dag = Dag::from_toml(&config).context("could not load the pipeline")?;
     let providers = ProviderSet::from_env(&dag).context("invalid provider settings")?;
+    #[cfg(feature = "tui")]
     if cli.ui {
         // `DAG_AGENT_BASE_URL` is checked before the UI takes over the
         // terminal; the TOML's own `base_url` was checked when it loaded.

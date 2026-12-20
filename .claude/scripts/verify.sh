@@ -32,8 +32,12 @@ replay() {
 step "cargo fmt --check" cargo fmt --all -- --check
 # shellcheck disable=SC2086
 step "cargo clippy" cargo clippy $flags --all-targets --quiet -- -D warnings
+# The build without the terminal UI (spec 05, Decision 05.10). Lints and tests
+# of that build run in CI only.
+# shellcheck disable=SC2086
+step "cargo check --no-default-features" cargo check $flags --no-default-features --all-targets --quiet
 # shellcheck disable=SC2086
 step "cargo test" cargo test $flags --quiet
 step "CI replay is byte-identical" replay
 
-printf '\nverify: all checks passed (fmt, clippy, tests, CI replay)\n'
+printf '\nverify: all checks passed (fmt, clippy, check without default features, tests, CI replay)\n'
