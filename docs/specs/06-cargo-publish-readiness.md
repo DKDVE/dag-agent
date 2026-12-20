@@ -91,10 +91,11 @@ Recorded from the person's answers on 2026-12-18.
 - **R3a Items the binary needs (answered 2026-12-18):** do not make `format_inputs` public. Add one public function, `ResponseCache::key_for(spec, inputs, ctx)`, which builds the key from the node, its inputs and the run context, and use it in both `CachedExecutor` and the TUI's `RecordingExecutor`, so the key is computed in one place (item 01 adds it, Decision 01.10). Make `nodes::user_message` public, with a doc comment, because it is the exact prompt sent to the model and the TUI shows it. Make `config::Dag::parse` public, because parsing a pipeline from a string is useful library API. Net change: two items become public and one new function is added.
 - **R3b Subprocess tests (accepted reading, 2026-12-18):** the two tests in `tests/planner.rs` that run the binary as a subprocess move to `tests/cli.rs` with the same names (AC7a).
 - **06.8 `wasm-tools` documentation (answered 2026-12-18):** yes, documented in the README under "Optional features", marked experimental. Since item 07 comes after this item, this item creates the section and item 07 adds the entry.
+- **06.9 `Dag::validate` (answered 2026-12-20, revises R3a):** make `Dag::validate` public, with a `///` comment. The planner calls it on a refinement answer (`src/planner/mod.rs:411`), and a library user who builds or edits a `Dag` in code needs the same check. The rejected option was to keep it private and have the planner serialize the `Dag` back to TOML and call `Dag::parse`. Net change from moving `planner` and `ui`: three items become public (`nodes::user_message`, `config::Dag::parse`, `config::Dag::validate`); `ResponseCache::key_for` was already public from item 01. Still for the person to edit, since it is approved text: AC7b (add `grep -n 'pub fn validate' src/config/mod.rs` prints one line), R3a's "Net change" sentence and the matching sentence under Risks.
 
 ## Open questions
 
-- **06.9 `Dag::validate` (question on approved Decision R3a; blocks approval of the plan):** the planner calls `dag.validate()` on a refinement answer after copying the input's provider settings into it (`src/planner/mod.rs:411`). `Dag::validate` is `pub(crate)` (`src/config/mod.rs:352`), and R3a does not list it, so after the move the binary cannot call it. A trial move on a scratch worktree (2026-12-20) confirmed this is the only item besides `user_message` and `Dag::parse` that the binary lacks. Options: **(a, recommended)** make `Dag::validate` public with a `///` comment: a library user who builds or edits a `Dag` in code needs to check it, exactly as the planner does; AC7b's net change becomes three items made public plus `key_for`. (b) keep it private: `validate_refinement` serializes the edited `Dag` back to TOML with `toml::to_string` and calls `Dag::parse`, a round trip with its own error path, kept only to avoid one public method. The plan below assumes (a). If the person picks (a), they also edit the approved text, which is theirs: AC7b gains `grep -n 'pub fn validate' src/config/mod.rs` prints one line, and R3a's "Net change: two items become public" and the matching sentence under Risks ("Net change: two items become public and one new function is added") become three.
+None.
 
 ## How
 
@@ -153,7 +154,7 @@ On a throwaway worktree of `master` (`23c6e61`, discarded afterwards), `planner`
 
 **Public API changes** (all breaking for anyone using today's unpublished API; there is no published version yet)
 - Removed: the modules `dag_agent::planner` and `dag_agent::ui`, with everything in them.
-- Made public: `nodes::user_message`, `config::Dag::parse`, `config::Dag::validate` (06.9).
+- Made public: `nodes::user_message`, `config::Dag::parse`, `config::Dag::validate` (Decision 06.9).
 - Unchanged: `ResponseCache::key_for` (public since item 01); `nodes::format_inputs` stays crate-private.
 - CLI: `--seed` removed.
 
@@ -169,7 +170,7 @@ On a throwaway worktree of `master` (`23c6e61`, discarded afterwards), `planner`
 | AC6 | new `tests/cli.rs::seed_flag_is_rejected`: `--config pipeline.toml --validate --seed 7` exits 2 and stderr names `--seed`; `--help` stdout does not contain `seed` | new test |
 | AC7 | the `grep` lines; `cargo test --doc` runs the two `compile_fail` doctests and the passing `nodes` doctest in `src/lib.rs`; `cargo run -- --config pipeline.toml --validate` exits 0 | new doctests, command |
 | AC7a | `test ! -e tests/planner.rs && test ! -e tests/ui.rs`; `cargo test --bin dag-agent` lists and passes the 24 moved unit tests (9 + 6 + 5 + 4); `cargo test --test cli -- plan_needs_an_api_key_but_no_config plan_usage_errors_are_rejected` passes 2 | moved tests |
-| AC7b | the `grep` lines of AC7b (plus `pub fn validate` if the person adds it, 06.9); doctests on `Dag::parse`, `Dag::validate` and `user_message` call them from outside the crate | new doctests |
+| AC7b | the `grep` lines of AC7b (plus `pub fn validate`, Decision 06.9, once the person adds it to AC7b); doctests on `Dag::parse`, `Dag::validate` and `user_message` call them from outside the crate | new doctests |
 | AC8 | `RUSTDOCFLAGS='-D missing_docs -D warnings' cargo doc --no-deps`, with and without default features; `grep -n unstable src/lib.rs`; `#![warn(missing_docs)]` keeps it under clippy | command |
 | AC9 | `grep -c 'cargo install --locked dag-agent' README.md` ≥ 1 | command |
 | AC9a | `grep -n '^## Optional features' README.md` prints one line; each feature name from `cargo metadata` appears in it | command |
