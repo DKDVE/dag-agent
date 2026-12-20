@@ -6,7 +6,7 @@
 
 mod common;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use async_trait::async_trait;
@@ -290,4 +290,323 @@ async fn blank_instruction_is_rejected() {
         "{result:?}"
     );
     assert!(calls.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Binary tests: `dag-agent plan` against a mock server.
+// ---------------------------------------------------------------------------
+
+use std::path::{Path, PathBuf};
+
+use common::{MockServer, Reply};
+use sha2::{Digest, Sha256};
+
+/// What one run of the binary gave.
+struct Run {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+/// Runs `dag-agent` in `dir` with no API key, no base URL and `env` set.
+async fn dag_agent(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Run {
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_dag-agent"));
+    command
+        .args(args)
+        .current_dir(dir)
+        .env_remove("FREELLMAPI_API_KEY")
+        .env_remove("DAG_AGENT_API_KEY")
+        .env_remove("DAG_AGENT_BASE_URL");
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    let output = command.output().await.unwrap();
+    Run {
+        code: output.status.code(),
+        stdout: String::from_utf8(output.stdout).unwrap(),
+        stderr: String::from_utf8(output.stderr).unwrap(),
+    }
+}
+
+/// Runs `dag-agent` in `dir` against `mock` with a test key.
+async fn live(dir: &Path, mock: &MockServer, args: &[&str]) -> Run {
+    dag_agent(
+        dir,
+        args,
+        &[
+            ("DAG_AGENT_BASE_URL", &mock.url),
+            ("DAG_AGENT_API_KEY", "test"),
+        ],
+    )
+    .await
+}
+
+/// The text of the user messages of a recorded request.
+fn user_message(request: &common::Request) -> String {
+    let messages = request.body["messages"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let mut text = String::new();
+    for message in messages.iter().filter(|m| m["role"] == "user") {
+        match &message["content"] {
+            serde_json::Value::String(content) => text.push_str(content),
+            serde_json::Value::Array(parts) => {
+                for part in parts {
+                    text.push_str(part["text"].as_str().unwrap_or_default());
+                }
+            }
+            _ => {}
+        }
+    }
+    text
+}
+
+/// `runs/plan_<first 12 hex chars of the SHA-256 of parts>.jsonl`.
+fn session_path(parts: &[&[u8]]) -> PathBuf {
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update(part);
+    }
+    let hex: String = hasher.finalize()[..6]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    PathBuf::from(format!("runs/plan_{hex}.jsonl"))
+}
+
+/// The lines of a cache file, parsed as JSON; none if it does not exist.
+fn cache_lines(path: &Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn invalid_plan_is_repaired() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = MockServer::start(vec![Reply::ok(&cyclic()), Reply::ok(&valid())]).await;
+    let run = live(dir.path(), &mock, &["plan", GOAL]).await;
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("generated.toml")).unwrap(),
+        valid()
+    );
+    assert_eq!(mock.count(), 2);
+    let second = user_message(&mock.requests()[1]);
+    assert!(second.contains("cycle detected: a -> b -> a"), "{second}");
+    assert!(second.contains(&cyclic()), "{second}");
+    assert!(
+        run.stderr
+            .contains("attempt 1 failed validation: cycle detected"),
+        "{}",
+        run.stderr
+    );
+}
+
+#[tokio::test]
+async fn repair_gives_up_after_max_attempts() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = MockServer::start(vec![Reply::ok(&cyclic())]).await;
+    let run = live(dir.path(), &mock, &["plan", GOAL]).await;
+    assert_eq!(mock.count(), 4);
+    assert_eq!(run.code, Some(1));
+    assert!(!dir.path().join("generated.toml").exists());
+    assert!(run.stderr.contains("after 4 attempts"), "{}", run.stderr);
+    assert!(run.stderr.contains("cycle detected"), "{}", run.stderr);
+}
+
+#[tokio::test]
+async fn max_repairs_flag_sets_the_limit() {
+    for (flag, calls) in [("0", 1), ("10", 11)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mock = MockServer::start(vec![Reply::ok(&cyclic())]).await;
+        let run = live(dir.path(), &mock, &["plan", GOAL, "--max-repairs", flag]).await;
+        assert_eq!(run.code, Some(1), "{}", run.stderr);
+        assert_eq!(mock.count(), calls, "--max-repairs {flag}");
+        assert!(
+            run.stderr.contains(&format!("after {calls} attempts")),
+            "{}",
+            run.stderr
+        );
+    }
+}
+
+#[tokio::test]
+async fn max_repairs_out_of_range_is_rejected() {
+    for flag in ["--max-repairs=11", "--max-repairs=-1"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mock = MockServer::start(vec![Reply::ok(&valid())]).await;
+        let run = live(dir.path(), &mock, &["plan", GOAL, flag]).await;
+        assert_eq!(run.code, Some(2), "{flag}: {}", run.stderr);
+        assert_eq!(mock.count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn executor_error_stops_the_loop() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = MockServer::start(vec![Reply::ok(&cyclic()), Reply::status(401)]).await;
+    let run = live(dir.path(), &mock, &["plan", GOAL]).await;
+    assert_eq!(mock.count(), 2);
+    assert_eq!(run.code, Some(1));
+    assert!(!dir.path().join("generated.toml").exists());
+    assert!(run.stderr.contains("attempt 2 failed"), "{}", run.stderr);
+    assert!(run.stderr.contains("401"), "{}", run.stderr);
+}
+
+#[tokio::test]
+async fn every_attempt_is_cached() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = MockServer::start(vec![
+        Reply::ok(&cyclic()),
+        Reply::ok("not = [toml"),
+        Reply::ok(&pipeline(&[("a", &["a"])])),
+        Reply::ok(&valid()),
+    ])
+    .await;
+    let run = live(dir.path(), &mock, &["plan", GOAL]).await;
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let lines = cache_lines(&dir.path().join(session_path(&[GOAL.as_bytes()])));
+    assert_eq!(lines.len(), 4);
+    assert!(lines.iter().all(|line| line["node_id"] == "planner"));
+    let keys: HashSet<&str> = lines
+        .iter()
+        .map(|line| line["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(keys.len(), 4);
+
+    // An attempt that ends in an error writes no line.
+    let dir = tempfile::tempdir().unwrap();
+    let mock = MockServer::start(vec![Reply::ok(&cyclic()), Reply::status(401)]).await;
+    live(dir.path(), &mock, &["plan", GOAL]).await;
+    assert_eq!(
+        cache_lines(&dir.path().join(session_path(&[GOAL.as_bytes()]))).len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn dry_run_is_cached() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = MockServer::start(vec![Reply::ok(&valid())]).await;
+    let run = live(dir.path(), &mock, &["plan", GOAL, "--dry-run"]).await;
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(run.stdout, valid());
+    assert_eq!(
+        cache_lines(&dir.path().join(session_path(&[GOAL.as_bytes()]))).len(),
+        1
+    );
+    assert!(!dir.path().join("generated.toml").exists());
+}
+
+#[tokio::test]
+async fn cache_path_is_derived_from_goal() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = MockServer::start(vec![Reply::ok(&valid())]).await;
+    // Hashed as given, untrimmed.
+    let goal = format!(" {GOAL} ");
+    let run = live(dir.path(), &mock, &["plan", &goal]).await;
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let expected = session_path(&[goal.as_bytes()]);
+    assert_ne!(expected, session_path(&[GOAL.as_bytes()]));
+    let files: Vec<PathBuf> = std::fs::read_dir(dir.path().join("runs"))
+        .unwrap()
+        .map(|entry| PathBuf::from("runs").join(entry.unwrap().file_name()))
+        .collect();
+    assert_eq!(files, [expected]);
+}
+
+#[tokio::test]
+async fn cache_flag_overrides_path() {
+    for flag in [&["--cache", "my.jsonl"][..], &["--cache=my.jsonl"]] {
+        let dir = tempfile::tempdir().unwrap();
+        let mock = MockServer::start(vec![Reply::ok(&valid())]).await;
+        let args = [&["plan", GOAL][..], flag].concat();
+        let run = live(dir.path(), &mock, &args).await;
+        assert_eq!(run.code, Some(0), "{}", run.stderr);
+        assert_eq!(cache_lines(&dir.path().join("my.jsonl")).len(), 1);
+        assert!(!dir.path().join("runs").exists());
+    }
+}
+
+/// The P1 warning for a missed attempt in `cache`.
+fn miss_warning(cache: &Path) -> String {
+    format!(
+        "warning: cache file `{}` has no response for this attempt, so it makes a live LLM call",
+        cache.display()
+    )
+}
+
+#[tokio::test]
+async fn plan_session_replays_offline() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = MockServer::start(vec![Reply::ok(&cyclic()), Reply::ok(&valid())]).await;
+    let first = live(dir.path(), &mock, &["plan", GOAL]).await;
+    assert_eq!(first.code, Some(0), "{}", first.stderr);
+    let cache = dir.path().join(session_path(&[GOAL.as_bytes()]));
+    let recorded = std::fs::read(&cache).unwrap();
+    let toml = std::fs::read(dir.path().join("generated.toml")).unwrap();
+    std::fs::remove_file(dir.path().join("generated.toml")).unwrap();
+
+    // No key and no base URL: a live call could not succeed.
+    let second = dag_agent(dir.path(), &["plan", GOAL], &[]).await;
+    assert_eq!(second.code, Some(0), "{}", second.stderr);
+    assert_eq!(
+        std::fs::read(dir.path().join("generated.toml")).unwrap(),
+        toml
+    );
+    assert_eq!(std::fs::read(&cache).unwrap(), recorded);
+    assert!(
+        !second.stderr.contains("warning: cache file"),
+        "{}",
+        second.stderr
+    );
+    assert_eq!(mock.count(), 2);
+}
+
+#[tokio::test]
+async fn partial_session_resumes_live_with_warning() {
+    let relative = session_path(&[GOAL.as_bytes()]);
+    // Run 1 stops on a provider error after one recorded answer.
+    let dir = tempfile::tempdir().unwrap();
+    let mock = MockServer::start(vec![Reply::ok(&cyclic()), Reply::status(401)]).await;
+    let first = live(dir.path(), &mock, &["plan", GOAL]).await;
+    assert_eq!(first.code, Some(1));
+    assert!(
+        !first.stderr.contains("warning: cache file"),
+        "{}",
+        first.stderr
+    );
+    let cache = dir.path().join(&relative);
+    assert_eq!(cache_lines(&cache).len(), 1);
+
+    // Run 2 replays attempt 1 and makes attempt 2 live.
+    let mock = MockServer::start(vec![Reply::ok(&valid())]).await;
+    let second = live(dir.path(), &mock, &["plan", GOAL]).await;
+    assert_eq!(second.code, Some(0), "{}", second.stderr);
+    assert_eq!(mock.count(), 1);
+    assert!(
+        second.stderr.contains(&miss_warning(&relative)),
+        "{}",
+        second.stderr
+    );
+    assert_eq!(cache_lines(&cache).len(), 2);
+
+    // One warning line per missed attempt.
+    let dir = tempfile::tempdir().unwrap();
+    let mock = MockServer::start(vec![Reply::ok(&cyclic()), Reply::status(401)]).await;
+    live(dir.path(), &mock, &["plan", GOAL]).await;
+    let mock = MockServer::start(vec![Reply::ok(&cyclic()), Reply::ok(&valid())]).await;
+    let second = live(dir.path(), &mock, &["plan", GOAL]).await;
+    assert_eq!(second.code, Some(0), "{}", second.stderr);
+    assert_eq!(mock.count(), 2);
+    let warnings = second
+        .stderr
+        .lines()
+        .filter(|line| *line == miss_warning(&relative))
+        .count();
+    assert_eq!(warnings, 2, "{}", second.stderr);
 }

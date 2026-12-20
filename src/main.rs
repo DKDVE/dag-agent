@@ -1,6 +1,6 @@
 //! CLI entry point for dag-agent, a deterministic multi-agent DAG runtime.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -9,16 +9,20 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use anyhow::{ensure, Context};
+use async_trait::async_trait;
 use chrono::Utc;
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
+use sha2::{Digest, Sha256};
 
 use dag_agent::config::{Dag, NodeSpec};
-use dag_agent::engine::{self, NodeOutput};
+use dag_agent::engine::{self, NodeError, NodeExecutor, NodeOutput, NodeResponse};
 use dag_agent::nodes::{
     FailoverEvent, KeyLookup, Provider, ProviderSet, RetryEvent, RetryObserver, RigNodeExecutor,
     API_KEY_VAR, LEGACY_API_KEY_VAR,
 };
-use dag_agent::planner::Planner;
+use dag_agent::planner::{
+    InvalidAttempt, PlanError, PlanRequest, Planner, DEFAULT_MAX_REPAIRS, MAX_REPAIRS,
+};
 use dag_agent::replay::{CachedExecutor, ResponseCache};
 use dag_agent::state::RunContext;
 use dag_agent::ui::{self, UiOptions};
@@ -81,30 +85,47 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Generate a pipeline from a goal written in natural language
-    Plan {
-        /// What the pipeline should achieve
-        goal: String,
-
-        /// Where to save the generated TOML; an existing file is overwritten
-        #[arg(long, default_value = "generated.toml")]
-        output: PathBuf,
-
-        /// Generate and validate the pipeline without saving it
-        #[arg(long)]
-        dry_run: bool,
-    },
+    Plan(PlanArgs),
 }
+
+/// Arguments of `dag-agent plan`.
+#[derive(Debug, Args)]
+struct PlanArgs {
+    /// What the pipeline should achieve
+    goal: String,
+
+    /// Where to save the generated TOML (default: generated.toml); an
+    /// existing file is overwritten
+    #[arg(long)]
+    output: Option<PathBuf>,
+
+    /// Generate and validate the pipeline without saving it; the session
+    /// is still recorded in its cache file
+    #[arg(long)]
+    dry_run: bool,
+
+    /// Times an invalid answer is sent back to the model to be repaired
+    #[arg(
+        long,
+        value_parser = clap::value_parser!(u8).range(0..=i64::from(MAX_REPAIRS)),
+        default_value_t = DEFAULT_MAX_REPAIRS
+    )]
+    max_repairs: u8,
+
+    /// Path to the session's cache file (default: runs/plan_<hash of the
+    /// goal>.jsonl); running the same command again replays it
+    #[arg(long)]
+    cache: Option<PathBuf>,
+}
+
+/// Where `plan` saves the pipeline when `--output` is not given.
+const DEFAULT_PLAN_OUTPUT: &str = "generated.toml";
 
 #[tokio::main]
 async fn main() -> anyhow::Result<ExitCode> {
     let cli = Cli::parse();
-    if let Some(Command::Plan {
-        goal,
-        output,
-        dry_run,
-    }) = cli.command
-    {
-        plan(&goal, (!dry_run).then_some(output.as_path())).await?;
+    if let Some(Command::Plan(args)) = cli.command {
+        plan(args).await?;
         return Ok(ExitCode::SUCCESS);
     }
     if let Some([old, new]) = cli.diff.as_deref() {
@@ -201,55 +222,125 @@ fn read_document(path: &Path) -> anyhow::Result<String> {
         .with_context(|| format!("could not read input document `{}`", path.display()))
 }
 
-/// Generates a pipeline for `goal`, prints it and saves it to `output`.
+/// Generates a pipeline, prints it and, unless `--dry-run`, saves it.
 ///
-/// Without an `output`, this is a dry run: no file is written, so the LLM
-/// response is not recorded in a cache file either.
-async fn plan(goal: &str, output: Option<&Path>) -> anyhow::Result<()> {
-    let cache_path = default_cache_path("plan");
+/// Every attempt goes through the session's cache file, so running the same
+/// command again replays the session without an API key.
+async fn plan(args: PlanArgs) -> anyhow::Result<()> {
+    let PlanArgs {
+        goal,
+        output,
+        dry_run,
+        max_repairs,
+        cache,
+    } = args;
+    let cache_path = cache.unwrap_or_else(|| plan_cache_path(&[goal.as_bytes()]));
     // A goal has no pipeline file, so only `DAG_AGENT_BASE_URL` can move it.
     let providers = ProviderSet::from(Provider::from_env(None));
+    // Read before `ResponseCache::new` creates `runs/`.
+    let recorded = cache_path
+        .try_exists()
+        .with_context(|| format!("could not access cache file `{}`", cache_path.display()))?;
     warn_legacy_key(&providers);
-    check_run_mode(false, &cache_path, &providers)?;
-    let llm = Box::new(RigNodeExecutor::with_providers(providers));
-    let planner = Planner::new(if output.is_some() {
-        Box::new(CachedExecutor::new(
-            llm,
-            ResponseCache::new(cache_path.clone()),
-        ))
+    if !recorded {
+        check_run_mode(false, &cache_path, &providers)?;
+    }
+    let shown = cache_path.display().to_string();
+    let llm: Box<dyn NodeExecutor> = Box::new(RigNodeExecutor::with_providers(providers));
+    // A recorded session answers from its file; each attempt it lacks is a
+    // live call, which is announced.
+    let llm = if recorded {
+        Box::new(WarnOnLive {
+            inner: llm,
+            warning: format!(
+                "warning: cache file `{shown}` has no response for this attempt, so it makes a live LLM call"
+            ),
+        })
     } else {
         llm
-    });
+    };
+    let planner = Planner::new(Box::new(CachedExecutor::new(
+        llm,
+        ResponseCache::new(cache_path),
+    )));
 
-    let toml = planner
-        .generate_dag(goal)
-        .await
-        .context("could not generate a pipeline")?;
-    Planner::validate(&toml).with_context(|| {
-        let message = "the generated pipeline is invalid";
-        if output.is_some() {
-            format!("{message} (see the response in `{}`)", cache_path.display())
-        } else {
-            message.to_owned()
+    let request = PlanRequest::Goal(&goal);
+    let mut report = |attempt: &InvalidAttempt<'_>| {
+        eprintln!(
+            "attempt {} failed validation: {}",
+            attempt.attempt,
+            first_line(&attempt.feedback())
+        );
+    };
+    let plan = match planner.plan(&request, max_repairs, &mut report).await {
+        Ok(plan) => plan,
+        Err(error @ PlanError::Invalid { .. }) => {
+            return Err(anyhow::Error::new(error).context(format!("see the responses in `{shown}`")))
         }
-    })?;
+        Err(error) => {
+            return Err(anyhow::Error::new(error).context("could not generate a pipeline"))
+        }
+    };
 
     let mut stdout = io::stdout().lock();
-    write!(stdout, "{toml}").context("could not write to stdout")?;
-    if let Some(path) = output {
-        if path.exists() {
-            eprintln!("overwriting existing file: {}", path.display());
-        }
-        fs::write(path, &toml)
-            .with_context(|| format!("could not save the pipeline to `{}`", path.display()))?;
-        let path = path.display();
-        writeln!(
-            stdout,
-            "✓ Saved to {path}. Run with: dag-agent --config {path}"
-        )
-        .context("could not write to stdout")?;
+    write!(stdout, "{}", plan.toml).context("could not write to stdout")?;
+    if dry_run {
+        return Ok(());
     }
+    let path = output.unwrap_or_else(|| PathBuf::from(DEFAULT_PLAN_OUTPUT));
+    if path.exists() {
+        eprintln!("overwriting existing file: {}", path.display());
+    }
+    fs::write(&path, &plan.toml)
+        .with_context(|| format!("could not save the pipeline to `{}`", path.display()))?;
+    let path = path.display();
+    writeln!(
+        stdout,
+        "✓ Saved to {path}. Run with: dag-agent --config {path}"
+    )
+    .context("could not write to stdout")?;
     Ok(())
+}
+
+/// Returns `runs/plan_<h>.jsonl`, where `<h>` is the first 12 hex
+/// characters of the SHA-256 of `parts`, one after the other.
+fn plan_cache_path(parts: &[&[u8]]) -> PathBuf {
+    let digest = parts
+        .iter()
+        .fold(Sha256::new(), |hasher, part| hasher.chain_update(part))
+        .finalize();
+    let hash: String = digest
+        .iter()
+        .take(6)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    PathBuf::from(format!("runs/plan_{hash}.jsonl"))
+}
+
+/// The first line of `text`.
+fn first_line(text: &str) -> &str {
+    text.lines().next().unwrap_or_default()
+}
+
+/// Prints a warning before each call it passes on. Placed under the
+/// [`CachedExecutor`] of a recorded session, it announces each live call
+/// that a missing response causes.
+struct WarnOnLive {
+    inner: Box<dyn NodeExecutor>,
+    warning: String,
+}
+
+#[async_trait]
+impl NodeExecutor for WarnOnLive {
+    async fn execute(
+        &self,
+        spec: &NodeSpec,
+        inputs: &HashMap<String, String>,
+        ctx: &RunContext,
+    ) -> Result<NodeResponse, NodeError> {
+        eprintln!("{}", self.warning);
+        self.inner.execute(spec, inputs, ctx).await
+    }
 }
 
 /// Writes the nodes of each layer, followed by a summary.
