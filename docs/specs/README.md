@@ -42,6 +42,6 @@ Items are worked on in this order. The backlog, with evidence from the code, is 
 | 04 | Iterative plan refinement | [04-iterative-plan-refinement.md](04-iterative-plan-refinement.md) | Done |
 | 05 | Toolchain and build hygiene | [05-toolchain-build-hygiene.md](05-toolchain-build-hygiene.md) | Done |
 | 08 | Load the cache once (in-memory index) | [08-cache-in-memory-index.md](08-cache-in-memory-index.md) | Done |
-| 00b | README numbers (after 05) | [00-why-rust-benchmarks.md](00-why-rust-benchmarks.md) (AC5, second half; Decision 00.10) | Ready to merge |
+| 00b | README numbers (after 05) | [00-why-rust-benchmarks.md](00-why-rust-benchmarks.md) (AC5, second half; Decision 00.10) | Done |
 | 06 | `cargo publish` readiness | [06-cargo-publish-readiness.md](06-cargo-publish-readiness.md) | Approved |
 | 07 | WASM sandbox for tools | [07-wasm-tool-sandbox.md](07-wasm-tool-sandbox.md) | Approved |
