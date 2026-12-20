@@ -1,5 +1,7 @@
 //! Generates a pipeline from a goal written in natural language.
 
+mod error;
+
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
