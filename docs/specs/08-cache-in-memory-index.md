@@ -1,6 +1,6 @@
 # 08 — Load the cache once (in-memory index)
 
-**Status:** Ready to merge
+**Status:** Done
 **Backlog item:** 08 · **Depends on:** 01 (format versions and the newer-line check, AC9 of item 01) — met: item 01 is `Done`
 
 ## What
