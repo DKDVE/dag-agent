@@ -35,13 +35,23 @@
 
 ### Install
 
+From crates.io:
+
+```bash
+cargo install --locked dag-agent
+```
+
+`--locked` builds with the dependency versions in the crate's `Cargo.lock`, the ones its tests ran against; without it, Cargo picks the newest compatible release of each dependency.
+
+Or build from a clone:
+
 ```bash
 git clone https://github.com/DKDVE/dag-agent.git
 cd dag-agent
 cargo build --release
 ```
 
-`cargo build --release --no-default-features` builds without the terminal UI (the `tui` feature), so `ratatui`, `crossterm` and `ascii-dag` are not compiled and `--ui` is rejected. `/verify` checks that this build compiles; CI also lints and tests it with `cargo clippy --no-default-features --all-targets -- -D warnings` and `cargo test --no-default-features`.
+To leave out the terminal UI, see [Optional features](#optional-features).
 
 ### Define a Pipeline
 
@@ -182,6 +192,21 @@ When the model's answer fails validation (a cycle, a duplicate ID, an unknown in
 
 Every attempt is recorded in the session's cache file: `runs/plan_<h>.jsonl`, where `<h>` is the first 12 hex characters of the SHA-256 of the goal, or for `--refine` of the input file's bytes followed by the instruction. `--cache <file>` chooses another path. Running the same command again replays the session from that file, with no API key and the same TOML; an attempt the file lacks is a live call, announced with a warning. Since a session replays, a fresh attempt at the same goal needs another `--cache`.
 
+## Optional features
+
+| Feature | Default | Turning it off |
+|---|---|---|
+| `tui` | on | Removes the interactive terminal UI: `ratatui`, `crossterm` and `ascii-dag` are not compiled, and `--ui` is rejected as a usage error. |
+
+To install or build without the terminal UI:
+
+```bash
+cargo install --locked --no-default-features dag-agent
+cargo build --release --no-default-features
+```
+
+Library users can set `default-features = false` on the `dag-agent` dependency. `/verify` checks that the build without default features compiles; CI also lints and tests it with `cargo clippy --no-default-features --all-targets -- -D warnings` and `cargo test --no-default-features`.
+
 ## The TUI
 
 ```bash
@@ -306,10 +331,10 @@ Recording needs an API key; the CI replay does not. If a prompt or model changes
 
 ```text
 src/
-├── main.rs          CLI entry point
-├── diff.rs          --diff: compares two cache files node by node
-├── lib.rs           Library modules
-├── planner/         Generates or refines a pipeline, repairing invalid answers
+├── main.rs          CLI entry point (binary)
+├── diff.rs          --diff: compares two cache files node by node (binary)
+├── planner/         Generates or refines a pipeline, repairing invalid answers (binary)
+├── lib.rs           Public library API: config, engine, nodes, replay, state (unstable while 0.x)
 ├── config/          TOML parsing and validation
 ├── engine/          Topological sort and layer-by-layer execution
 ├── nodes/
@@ -320,14 +345,14 @@ src/
 │   └── mock.rs      Canned outputs for tests
 ├── replay/          Response cache, stored as JSONL and read once per run
 ├── state/           RunContext, shared by all nodes of a run
-└── ui/
+└── ui/              Terminal UI (binary, `tui` feature)
     ├── mod.rs       App state and event loop
     ├── events.rs    Keybindings
     ├── runner.rs    Background runs and progress reports
     ├── state.rs     Modes, node statuses and run results
     └── widgets.rs   DAG, output, diff and status bar drawing
 tests/
-├── cli.rs           --validate, --diff and --input flags
+├── cli.rs           --validate, --diff and --input flags, plan's usage errors
 ├── cache_index.rs   The cache file read once per run, and what a run sees
 ├── common/          Mock server and fake transport shared by provider tests
 ├── e2e.rs           Run a pipeline, then replay it from its cache
@@ -336,11 +361,11 @@ tests/
 ├── nodes.rs         Node executors
 ├── per_node_hashing.rs  Cache format versions, key components and --diff reasons
 ├── plan_refinement.rs  Repairs, plan --refine and plan sessions that replay
-├── planner.rs       Planner and the plan subcommand
 ├── provider_retries.rs  Provider settings, API keys, retries and backoff
-├── replay.rs        Cache hits and misses
-└── ui.rs            TUI on a headless backend
+└── replay.rs        Cache hits and misses
 ```
+
+The planner's and the TUI's in-process tests are unit tests of the binary, next to their code (`src/planner/*_tests.rs`, `src/ui/*_tests.rs`); `cargo test` runs them.
 
 ## Roadmap
 
