@@ -208,3 +208,64 @@ No dependency is added to `[dependencies]`, so the shipped binary is unchanged. 
 - **Reference numbers (Decision 00.9).** The reference machine is an `ubuntu-latest` runner (Decision 00.3) and Claude never pushes, so at `Ready to merge` AC4, AC5 (first half) and AC6 stay unchecked. Item 00 stays at `Ready to merge` until the person has pushed the branch and pastes a CI run's job summary into a later session; that session adds the `## Pre-05 baseline` section with the table, ticks AC4, AC5 (first half) and AC6, and commits.
 - **Setup failures (Decision 00.11).** `bench/compare.py` exits non-zero on a setup failure (venv creation, `pip install`) or an AC2 output-check failure, and on nothing else; AC6 is worded to match.
 - **README numbers (Decision 00.10).** AC5's second half is not part of this build. It is index row 00b, after item 05, and re-runs `compare.py` on the reference machine once 05 is `Done`.
+
+### 00b — README numbers (plan)
+
+**Status (index row 00b):** Plan in review. The `**Status:**` line at the top of this spec belongs to item 00, which is `Done`, and does not change. Row 00b's status lives in the index of `docs/specs/README.md` (Decision 00.10) and is repeated here.
+
+Scope: AC5, second half only. After item 05 is `Done` (met, and item 08 is `Done` too), `README.md` gets a results table from the reference machine, the command that produced it, the CPU and memory of the runner, and a sentence stating that live LLM latency is network-bound and not improved by Rust. No code in `src/`, no new dependency, no CI change.
+
+#### Design
+
+**1. Where the numbers come from.** The reference machine is the `ubuntu-latest` runner of the `release` job in `.github/workflows/dag-agent.yml` (Decision 00.3), which already runs `python3 bench/compare.py --binary target/release/dag-agent` twice and writes the first table and the stability table to the job summary (lines 68-78). CI runs only `on: pull_request` (line 3) and Claude never pushes, so, as for the pre-05 baseline (Decision 00.9), the numbers reach the session from the person. The job summary holds no commit or run link, so the person pastes three things: the `release` job's summary, the run's URL, and the commit the job built. A `pull_request` run checks out `refs/pull/N/merge`, not the pull request's head, so the commit that counts is that merge commit, the SHA printed by the run's `actions/checkout` step ("HEAD is now at …"); if it is not in the local repository, `git fetch origin pull/N/merge` (a read, not a push) brings it. The paste is usable only if all of these hold, and the build checks each one before writing anything:
+
+- the merge commit has the same `src/`, `Cargo.toml`, `Cargo.lock`, `pipeline.toml`, `ci/` and `bench/` as the branch: `git diff --exit-code <merge commit> HEAD -- src Cargo.toml Cargo.lock pipeline.toml ci bench` exits 0. A run on pull request #17's final head or on this item's own draft pull request can qualify, since the README change is not measured; the diff decides;
+- the summary holds the results table, the environment block and the stability table, and the stability table marks no timing metric over 10 % (AC4's method held on that run). If one is over, the build stops and asks for another run, as Decision 00.12 did;
+- the stripped-binary row of the table equals the `stripped release binary: N bytes` line of the same job's size step (item 05, AC4), so the figure is the post-05 binary (about 7.8 MB, item 05's Measurements), not the 13.7 MB pre-05 one.
+
+If the summary, the run URL or the merge commit has not been pasted into the session when the build starts, the build stops at `Plan approved` (it does not set `In progress`) and asks the person for all three, naming the three checks.
+
+**2. README section.** A new `## Performance` section in `README.md`, between `### Key Design Decisions` and `## CI Integration`, holds:
+
+- one sentence saying what is compared: dag-agent against two Python programs that do the same offline work, a standard-library-only one and a langgraph/openai one, with a link to `bench/README.md`;
+- the results table copied from the job summary with no figure changed, in the form of `## Pre-05 baseline` above: the four metric rows and the interpreter row, three implementation columns, bytes with the MiB figure in brackets. The `/bin/true` control line and compare.py's explanatory sentence are left out of the README (they check the method, and `bench/README.md` explains them);
+- the command, in a `bash` block: `cargo build --release && python3 bench/compare.py --binary target/release/dag-agent` (the one command of `bench/README.md`);
+- the runner: CPU model and core count, total memory, OS, `rustc --version` and Python version, copied from the environment block, plus the date, the commit and a link to the CI run;
+- a sentence on what the numbers mean: start-up time is a fresh process with a warm file cache, not a cold start, and the minimal baseline's few KiB of files need a Python interpreter (the interpreter row), while dag-agent needs nothing else;
+- the network-bound sentence, worded: "A live run is dominated by network-bound LLM latency, which Rust does not change; these numbers cover only the work around the calls: start-up, replay, memory and size."
+
+The footer slogan ("No GC. No GIL. No surprises.", `README.md:339`) stays: AC5 does not ask for it to go. The README's `## CI Integration` example, which no longer matches the workflow's job names, is also left alone; it is outside AC5.
+
+**3. Spec.** In this spec, AC5's "Proven by" gains the second half (the README section, with the run link), and a sentence under `## Pre-05 baseline` points to the README section for the post-05 numbers. The pre-05 table stays as it is, as the "before 05" record.
+
+#### Files touched
+
+- `README.md`: the new `## Performance` section.
+- `tests/benchmarks.rs`: one new test (Test plan), and a line in its `//!` module doc naming the README check.
+- This spec: this subsection, AC5's "Proven by", the pointer under `## Pre-05 baseline`, and a `#### Measurements` block (Size and build time).
+- `docs/specs/README.md`: row 00b's status.
+- Not touched: `src/`, `Cargo.toml`, `Cargo.lock`, `bench/`, `.github/`, `ci/baseline.jsonl`, `ci/expected.txt`. No public API change.
+
+#### Test plan
+
+| AC | Check |
+|---|---|
+| AC5 (second half) | New test `tests/benchmarks.rs::readme_has_reference_numbers`, written first and failing until the section exists. It reads `README.md` from `env!("CARGO_MANIFEST_DIR")`, takes the text from the `## Performance` heading up to the next line starting `## ` (or the end), and asserts that this section contains: the command `python3 bench/compare.py --binary target/release/dag-agent`; a table row starting `\| Start-up time (fresh process, warm file cache), \`--replay\`` whose three other cells each match `^[0-9][0-9,.]* ms$` after trimming; lines starting `- CPU:` and `- Memory:`; and one line containing both `network-bound` and `Rust does not change`. Plain `#[test]`: it does no async work. This guards the section against a later edit dropping a required part; it cannot check that the figures are the reference machine's, which is the build's check against the pasted summary (Design 1). |
+| AC5 (second half), figures | During the build: every figure in the README table equals the pasted job summary's; the stripped-binary figure equals the size step's line. Recorded in AC5's "Proven by" with the run link. |
+
+No proptest: no algorithm changes.
+
+#### Cache format and determinism
+
+Nothing that reads or writes the cache changes. `ci/baseline.jsonl` and `ci/expected.txt` are unchanged, so every old baseline replays as before; the CI replay diff and the AC2 output check of `bench/compare.py` still run on every pull request.
+
+#### Size and build time
+
+No dependency and no code in the binary changes, so the shipped binary should not change. Per CLAUDE.md it is measured, not assumed: in step 1 (before) and step 3 (after), on the same machine, `cargo build --release --locked`, then `T=$(mktemp) && strip -o "$T" target/release/dag-agent && stat -c %s "$T"`; both numbers, the commit and `rustc --version` go in a `#### Measurements` block under this subsection. `cargo test` compiles one more test function in an existing test file.
+
+#### Steps (one commit each)
+
+1. Check the pasted job summary against Design 1. If it fails a check or is missing, stop and ask the person (status stays `Plan approved`). Otherwise `git switch -c feat/00b-readme-numbers` from `master` once this plan's branch (`docs/00b-plan`) is merged there, or from `docs/00b-plan` if it is not, set row 00b to `In progress` here and in the index, and measure the stripped binary (Size and build time). Commit `docs(specs): start item 00b`.
+2. Add `tests/benchmarks.rs::readme_has_reference_numbers`; run it and see it fail; add the `## Performance` section to `README.md`; run it and see it pass. Commit `docs(readme): add reference benchmark numbers`.
+3. Measure the stripped binary again; record both numbers. Update AC5's "Proven by" and the pointer under `## Pre-05 baseline`. Commit `docs(specs): record item 00b numbers`.
+4. `/verify`, rust-reviewer on `git diff master...HEAD` (or `git diff docs/00b-plan...HEAD` if step 1 branched from the unmerged plan branch); set row 00b to `Ready to merge` here and in the index. Commit `docs(specs): item 00b ready to merge`.
