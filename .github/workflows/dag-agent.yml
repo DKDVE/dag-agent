@@ -70,6 +70,21 @@ jobs:
           set -euo pipefail
           target/release/dag-agent --config pipeline.toml --replay --cache ci/baseline.jsonl > actual.txt
           diff ci/expected.txt actual.txt
+      # The crate as it would be published (spec 06, AC2, AC3): builds from the
+      # packaged files alone, carries no repository-only file, and stays at
+      # most 200 KiB.
+      - run: cargo package --locked
+      - run: |
+          set -euo pipefail
+          version=$(cargo metadata --locked --format-version 1 --no-deps | jq -r '.packages[0].version')
+          cargo package --locked --list > package.txt
+          # Passes only on grep's "no match" exit code 1 (Decision 05.12).
+          rc=0
+          grep -E '^(ci|docs|\.claude|bench|runs|\.github)/|^[^/]+\.txt$' package.txt || rc=$?
+          test "$rc" -eq 1
+          size=$(stat -c %s "target/package/dag-agent-$version.crate")
+          echo "packaged crate: $size bytes" >> "$GITHUB_STEP_SUMMARY"
+          test "$size" -le 204800
       # Benchmarks (spec 00): report only. No step compares a number with a
       # threshold; setup failures and an output mismatch still fail the job.
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
