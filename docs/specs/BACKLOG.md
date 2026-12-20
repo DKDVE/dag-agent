@@ -89,3 +89,17 @@ What the code shows today:
 - Any node that declares a tool is rejected (`src/nodes/llm.rs:68`), and `max_tool_calls` (`src/config/mod.rs:65`) only sets rig's turn limit.
 - wasmtime is large. It must go behind a Cargo feature that is off by default, or it breaks the "lightweight" goal.
 - Tool results must be recorded and replayed, or determinism breaks.
+
+## 09 — Stable replay timings in the benchmark
+
+**Goal:** find, with measurements, why `bench/compare.py`'s stability check keeps flagging a timing over 10 %, before changing the script or the criterion.
+
+What the code and CI show today:
+- Three of the last four CI comparisons flagged a row over 10 %: item 00's first run (`minimal --replay` 14.1 %), pull request #17 attempt 1 (`dag-agent --validate` 10.4 %), and run 50651870053 (`dag-agent --replay` 33.3 %, 3.91 ms against 2.93 ms, while the `/bin/true` control moved 0.0 % and `dag-agent --validate` 1.8 %). The check never fails the job (`bench/compare.py` stability form), but a flagged run cannot be used for reference numbers (item 00, Decision 00.12; item 00b, Design 1).
+- CI runs `compare.py` twice in the `release` job and compares the two JSON reports (`.github/workflows/dag-agent.yml:74-76`). The relative difference is |run 1 - run 2| / the smaller median, with a fixed 10 % limit.
+- The cache is copied with `shutil.copyfile` once per `compare.py` run (`bench/compare.py:290`), before the AC2 output check (`check_outputs`) and before any timed run, not before each timed replay. Timing order within one run is the control, then all three `--validate` measurements, then all three `--replay` measurements (`compare`, `MODES`), so `dag-agent --replay` is timed right after `idiomatic --validate`.
+- Before every timed run, GNU time writes peak RSS to a small file (`measure_once`, `-o rss_file`), and the script reads it back.
+
+Hypotheses to test, not conclusions:
+1. Copying the cache, and the disk writeback that follows, disturbs the timed replays that come after it.
+2. A purely relative 10 % limit is fragile for processes that take a few milliseconds, where a 1 ms disturbance is already over 30 %.

@@ -45,3 +45,4 @@ Items are worked on in this order. The backlog, with evidence from the code, is 
 | 00b | README numbers (after 05) | [00-why-rust-benchmarks.md](00-why-rust-benchmarks.md) (AC5, second half; Decision 00.10) | Plan approved |
 | 06 | `cargo publish` readiness | [06-cargo-publish-readiness.md](06-cargo-publish-readiness.md) | Approved |
 | 07 | WASM sandbox for tools | [07-wasm-tool-sandbox.md](07-wasm-tool-sandbox.md) | Approved |
+| 09 | Stable replay timings in the benchmark | — | Not started |
