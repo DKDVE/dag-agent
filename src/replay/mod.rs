@@ -381,6 +381,8 @@ impl ResponseCache {
     /// of one line takes a few microseconds, while a hop to the blocking pool
     /// costs about 58 µs (item 08, "Measurement that settles AC1's stop
     /// rule"; Decision P1). Opening by path makes a deleted file an error.
+    /// On a slow or network filesystem this read blocks the calling worker
+    /// thread for as long as the read takes.
     fn read_line(&self, key: &str, pos: Pos) -> Result<String, ReplayError> {
         let offset = pos.offset;
         let mut file = File::open(&self.path)
@@ -453,7 +455,8 @@ impl ResponseCache {
     ///
     /// Returns [`ReplayError::IoError`] if the file or its parent directories
     /// cannot be written, or [`ReplayError::JsonError`] if the entry cannot be
-    /// serialized.
+    /// serialized. If the index lock was poisoned by an earlier panic, the
+    /// error is returned after the line was written: a later run reads it.
     pub async fn put(&self, key: CacheKey, response: &NodeResponse) -> Result<(), ReplayError> {
         let CacheKey {
             key,
