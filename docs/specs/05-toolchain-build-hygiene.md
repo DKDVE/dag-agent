@@ -1,6 +1,6 @@
 # 05 — Toolchain and build hygiene
 
-**Status:** Ready to merge
+**Status:** Done
 **Backlog item:** 05 · **Depends on:** 00's criterion benchmarks, for AC9 only — met: item 00 is `Done` and `benches/core.rs` exists (Decision 05.13) (00's README numbers in turn wait for this item, Decision 00.5)
 
 ## What
