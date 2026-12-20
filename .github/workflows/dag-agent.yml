@@ -72,7 +72,8 @@ jobs:
           diff ci/expected.txt actual.txt
       # The crate as it would be published (spec 06, AC2, AC3): builds from the
       # packaged files alone, carries no repository-only file, and stays at
-      # most 200 KiB.
+      # most 200 KiB. cargo package refuses uncommitted changes to packaged
+      # files, so no earlier step may edit a file the `include` list names.
       - run: cargo package --locked
       - run: |
           set -euo pipefail

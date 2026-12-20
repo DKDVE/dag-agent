@@ -126,7 +126,7 @@ where
 }
 
 /// The part of a [`RetryEvent`] the UI shows.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct RetryNotice {
     /// ID of the node being retried.
     pub node_id: String,
