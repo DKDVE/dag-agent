@@ -211,7 +211,7 @@ No dependency is added to `[dependencies]`, so the shipped binary is unchanged. 
 
 ### 00b — README numbers (plan)
 
-**Status (index row 00b):** In progress. The `**Status:**` line at the top of this spec belongs to item 00, which is `Done`, and does not change. Row 00b's status lives in the index of `docs/specs/README.md` (Decision 00.10) and is repeated here.
+**Status (index row 00b):** Ready to merge. The `**Status:**` line at the top of this spec belongs to item 00, which is `Done`, and does not change. Row 00b's status lives in the index of `docs/specs/README.md` (Decision 00.10) and is repeated here.
 
 Scope: AC5, second half only. After item 05 is `Done` (met, and item 08 is `Done` too), `README.md` gets a results table from the reference machine, the command that produced it, the CPU and memory of the runner, and a sentence stating that live LLM latency is network-bound and not improved by Rust. No code in `src/`, no new dependency, no CI change.
 
