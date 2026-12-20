@@ -5,3 +5,4 @@ runs/
 *.jsonl
 out*.txt
 !ci/*.jsonl
+!tests/fixtures/*.jsonl

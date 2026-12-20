@@ -82,7 +82,7 @@ backoff_max_ms = 8000                  # largest wait bound
                                        # divided by the providers not yet tried
 ```
 
-The value of the variable named by `api_key_env` is sent to `base_url` as a bearer token, so only point it at a secret meant for that endpoint. `dag-agent plan` never writes a `[provider]` section; add it to the saved file by hand.
+The value of the variable named by `api_key_env` is sent to `base_url` as a bearer token, so only point it at a secret meant for that endpoint. A plan generated from a goal never has a `[provider]` section; add it to the saved file by hand. `plan --refine` never shows the model the input's `[provider]`, `[providers.<name>]` or `default_provider`, and copies them unchanged, comments included, into the result. Everything else in the file is sent as it is, comments and preambles included, so keep secrets out of them.
 
 Connection errors, HTTP 429 and 5xx replies are retried with full-jitter backoff; `Retry-After` is honoured on 429 and 503. Any 4xx other than 429 fails the node at once. A 429 whose body says `insufficient_quota` ends that provider's turn without a retry, as does a `Retry-After` or backoff that would run past the node's budget: the next provider in the node's list is called straight away, and with none left the node fails. All attempts and waits, on every provider, share the node's `timeout_ms`: an attempt that gets no reply in time is not retried. `--verbose` prints one line per retry, and the TUI shows a retry count on the node. None of these settings is part of the cache key, so recorded caches replay whatever the provider.
 
@@ -166,9 +166,19 @@ Cache files written before per-node hashing have no format version. Their nodes 
 ./target/release/dag-agent plan "Summarize a research paper and write a blog post" \
   --output paper.toml
 ./target/release/dag-agent --config paper.toml --input sample_paper.txt
+
+# Change an existing pipeline instead of starting over
+./target/release/dag-agent plan --refine paper.toml "add a fact-checker before the writer" \
+  --output paper-checked.toml
 ```
 
-Add `--dry-run` to print the plan without saving it. `--input` takes UTF-8 text, of which the first 8,000 characters are sent to the root nodes.
+Add `--dry-run` to print the plan without saving it; the session is still recorded in its cache file. `--input` takes UTF-8 text, of which the first 8,000 characters are sent to the root nodes.
+
+When the model's answer fails validation (a cycle, a duplicate ID, an unknown input, a TOML syntax error, more than 7 nodes), the error is sent back and the model tries again: 3 repairs by default, so at most 4 calls. `--max-repairs N` sets the number of repairs, from 0 to 10. A provider error, timeout or exhausted budget ends the command at once.
+
+`--refine <file>` takes the goal as an instruction for changing that file. The request goes where a run of the file would go: `DAG_AGENT_BASE_URL` if set, otherwise the file's default provider. The result is written to `--output` (default `generated.toml`), and the input file is only overwritten when `--output` names it. Refining `generated.toml` itself needs an explicit `--output` (or `--dry-run`).
+
+Every attempt is recorded in the session's cache file: `runs/plan_<h>.jsonl`, where `<h>` is the first 12 hex characters of the SHA-256 of the goal, or for `--refine` of the input file's bytes followed by the instruction. `--cache <file>` chooses another path. Running the same command again replays the session from that file, with no API key and the same TOML; an attempt the file lacks is a live call, announced with a warning. Since a session replays, a fresh attempt at the same goal needs another `--cache`.
 
 ## The TUI
 
@@ -230,7 +240,7 @@ During a run, the cache sits in front of the LLM executor: a hit never reaches t
 | Concurrency | `futures::future::join_all` per layer, on tokio |
 | Cache key | SHA-256(node_id + input + model + preamble + max_tokens + doc_hash) |
 | Error handling | `thiserror` (library) + `anyhow` (binary) |
-| LLM calls | Pipeline runs always go through `ResponseCache`; only `plan --dry-run` skips it |
+| LLM calls | Every call goes through `ResponseCache`: pipeline runs and `plan`, `--dry-run` included |
 | DAG source | Static TOML (v1), LLM-generated via `plan` (v1.5) |
 
 ## CI Integration
@@ -267,7 +277,7 @@ src/
 ├── main.rs          CLI entry point
 ├── diff.rs          --diff: compares two cache files node by node
 ├── lib.rs           Library modules
-├── planner.rs       Generates a pipeline from a natural-language goal
+├── planner/         Generates or refines a pipeline, repairing invalid answers
 ├── config/          TOML parsing and validation
 ├── engine/          Topological sort and layer-by-layer execution
 ├── nodes/
@@ -289,8 +299,10 @@ tests/
 ├── common/          Mock server and fake transport shared by provider tests
 ├── e2e.rs           Run a pipeline, then replay it from its cache
 ├── failover.rs      Named providers, failover, --strict and served_by
+├── fixtures/        Recorded sessions replayed by the tests
 ├── nodes.rs         Node executors
 ├── per_node_hashing.rs  Cache format versions, key components and --diff reasons
+├── plan_refinement.rs  Repairs, plan --refine and plan sessions that replay
 ├── planner.rs       Planner and the plan subcommand
 ├── provider_retries.rs  Provider settings, API keys, retries and backoff
 ├── replay.rs        Cache hits and misses
@@ -310,7 +322,7 @@ tests/
 | ✅ | Interactive TUI |
 | ✅ | OpenAI-compatible endpoints |
 | 🔜 | WASM sandbox |
-| 🔜 | Iterative plan refinement |
+| ✅ | Iterative plan refinement |
 | 🔜 | Per-node input hashing |
 | ✅ | Multi-provider failover |
 | 🔜 | `cargo publish` |

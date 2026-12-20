@@ -370,6 +370,13 @@ impl ProviderSet {
         &self.providers[self.default]
     }
 
+    /// Returns the default provider and drops the others.
+    pub fn into_default(mut self) -> Provider {
+        // Every constructor makes `default` a valid index, as in
+        // `default_provider`.
+        self.providers.swap_remove(self.default)
+    }
+
     /// Returns every provider, in name order.
     pub fn iter(&self) -> impl Iterator<Item = &Provider> {
         self.providers.iter()
@@ -616,6 +623,18 @@ mod tests {
     const TWO: &str = "default_provider = \"primary\"\n\
         [providers.primary]\nbase_url = \"http://primary/v1\"\n\
         [providers.backup]\nbase_url = \"http://backup/v1\"\nmax_attempts = 5\n";
+
+    #[test]
+    fn into_default_returns_the_default() -> Result<(), ConfigError> {
+        let two = "default_provider = \"b\"\n\
+            [providers.a]\nbase_url = \"http://a/v1\"\n\
+            [providers.b]\nbase_url = \"http://b/v1\"\n";
+        let set = ProviderSet::from_config(&dag(two), &env_of(&[]))?;
+        let provider = set.into_default();
+        assert_eq!(provider.name(), "b");
+        assert_eq!(provider.base_url(), "http://b/v1");
+        Ok(())
+    }
 
     #[test]
     fn env_applies_to_default_only() -> Result<(), ConfigError> {

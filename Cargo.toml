@@ -26,6 +26,9 @@ similar = "2"
 # Both already built for rig-core; direct use adds no crate.
 fastrand = "2.5"
 httpdate = "1.0"
+# Already built for `toml`, with these features on; direct use adds no crate.
+# `parse` reads a pipeline file as a document and `display` prints it.
+toml_edit = { version = "0.22", default-features = false, features = ["parse", "display"] }
 
 [dev-dependencies]
 proptest = "1"
