@@ -337,8 +337,38 @@ impl Dag {
         Self::parse(&text, path)
     }
 
-    /// Parses and validates TOML text; `path` is only used in error messages.
-    pub(crate) fn parse(text: &str, path: &Path) -> Result<Self, ConfigError> {
+    /// Parses pipeline TOML from a string and validates it, as
+    /// [`Dag::from_toml`] does for a file. `path` is only used in error
+    /// messages; nothing is read from it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::Parse`] if the text is not a valid pipeline
+    /// file, and any error of [`Dag::validate`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::path::Path;
+    /// use dag_agent::config::Dag;
+    ///
+    /// let text = r#"
+    /// [[nodes]]
+    /// id = "researcher"
+    /// model = "openai:auto"
+    /// preamble = "Summarize the topic."
+    ///
+    /// [[nodes]]
+    /// id = "writer"
+    /// model = "openai:auto"
+    /// preamble = "Draft an article from the research."
+    /// inputs = ["researcher"]
+    /// "#;
+    /// let dag = Dag::parse(text, Path::new("pipeline.toml")).unwrap();
+    /// assert_eq!(dag.nodes.len(), 2);
+    /// assert_eq!(dag.nodes[1].inputs, ["researcher"]);
+    /// ```
+    pub fn parse(text: &str, path: &Path) -> Result<Self, ConfigError> {
         let dag: Self = toml::from_str(text).map_err(|source| ConfigError::Parse {
             path: path.to_path_buf(),
             source: Box::new(source),
@@ -348,8 +378,42 @@ impl Dag {
     }
 
     /// Checks the provider settings, node IDs, models, routes and inputs,
-    /// and rejects cycles.
-    pub(crate) fn validate(&self) -> Result<(), ConfigError> {
+    /// and rejects cycles. [`Dag::parse`] and [`Dag::from_toml`] call it; call
+    /// it yourself after building or editing a `Dag` in code.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first problem found: for example
+    /// [`ConfigError::DuplicateNodeId`] if two nodes share an ID,
+    /// [`ConfigError::UnknownInput`] if an input names no node, or
+    /// [`ConfigError::CycleDetected`] if the inputs form a cycle.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::path::Path;
+    /// use dag_agent::config::{ConfigError, Dag};
+    ///
+    /// let text = r#"
+    /// [[nodes]]
+    /// id = "a"
+    /// model = "openai:auto"
+    /// preamble = "First step."
+    ///
+    /// [[nodes]]
+    /// id = "b"
+    /// model = "openai:auto"
+    /// preamble = "Second step."
+    /// inputs = ["a"]
+    /// "#;
+    /// let mut dag = Dag::parse(text, Path::new("pipeline.toml")).unwrap();
+    /// assert!(dag.validate().is_ok());
+    ///
+    /// // Make `a` depend on `b` too: now the inputs form a cycle.
+    /// dag.nodes[0].inputs.push("b".into());
+    /// assert!(matches!(dag.validate(), Err(ConfigError::CycleDetected { .. })));
+    /// ```
+    pub fn validate(&self) -> Result<(), ConfigError> {
         let default = self.validate_providers()?;
         let defined = self.provider_names();
         let mut by_id = HashMap::with_capacity(self.nodes.len());

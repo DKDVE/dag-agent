@@ -257,9 +257,54 @@ pub fn parse_model(model: &str) -> Result<&str, NodeError> {
     Ok(name)
 }
 
-/// Returns the user message for a node: the source document and the task if the
-/// node is [shown the document](document_section), and its inputs otherwise.
-pub(crate) fn user_message(
+/// Returns the user message sent to the model for a node, exactly as
+/// [`RigNodeExecutor`] sends it.
+///
+/// A node without inputs is shown the run's source document, if
+/// [`RunContext::document`] is set: the message is the document under a
+/// heading (cut off after 8,000 characters, with a note), then the node's
+/// preamble as the task. Otherwise the message is the node's inputs, each
+/// under a heading with the input's node ID, in the order of
+/// [`NodeSpec::inputs`].
+///
+/// # Errors
+///
+/// Returns [`NodeError::ValidationError`] if an input named in
+/// [`NodeSpec::inputs`] is missing from `inputs`.
+///
+/// # Examples
+///
+/// ```
+/// use std::collections::HashMap;
+/// use std::path::Path;
+/// use dag_agent::config::Dag;
+/// use dag_agent::nodes::user_message;
+/// use dag_agent::state::RunContext;
+///
+/// let text = r#"
+/// [[nodes]]
+/// id = "researcher"
+/// model = "openai:auto"
+/// preamble = "Summarize the document."
+///
+/// [[nodes]]
+/// id = "writer"
+/// model = "openai:auto"
+/// preamble = "Draft an article."
+/// inputs = ["researcher"]
+/// "#;
+/// let dag = Dag::parse(text, Path::new("pipeline.toml")).unwrap();
+/// let ctx = RunContext { document: Some("Rust is fast.".into()) };
+///
+/// let first = user_message(&dag.nodes[0], &HashMap::new(), &ctx).unwrap();
+/// assert!(first.contains("Rust is fast."));
+/// assert!(first.ends_with("Task: Summarize the document."));
+///
+/// let inputs = HashMap::from([("researcher".to_string(), "A summary.".to_string())]);
+/// let second = user_message(&dag.nodes[1], &inputs, &ctx).unwrap();
+/// assert_eq!(second, "## researcher\n\nA summary.");
+/// ```
+pub fn user_message(
     spec: &NodeSpec,
     inputs: &HashMap<String, String>,
     ctx: &RunContext,
