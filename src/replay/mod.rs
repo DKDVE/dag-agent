@@ -1069,10 +1069,23 @@ mod tests {
             // The first poll starts the blocking write, which then fails.
             let _ = futures::poll!(put.as_mut());
         }
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        // The blocking write task holds a clone of the run's `Arc` until it
+        // returns, so the count falling back to one means the failed write
+        // has finished. Polled every 10 ms, failing after 2 s.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while Arc::strong_count(&cache.run) > 1 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the dropped put's blocking task did not finish within 2 s"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         std::fs::remove_dir(&cache.path)?;
         std::fs::rename(&aside, &cache.path)?;
-        // One-sided: a blocking task that has not run yet also gives a miss.
+        assert!(
+            !cache.state()?.wrote,
+            "a failed put marked the run as written"
+        );
         assert_eq!(cache.get("new").await?, None);
         assert_eq!(std::fs::read(&cache.path)?, before);
         Ok(())
