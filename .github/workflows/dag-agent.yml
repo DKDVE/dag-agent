@@ -6,14 +6,59 @@ permissions:
   contents: read
 
 jobs:
-  replay:
+  # The contributor's gate (spec 05, AC6) on the minimum supported Rust and
+  # the latest stable, in the dev profile.
+  check:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: ["1.97.1", stable]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      # fmt, clippy, check without default features, tests and the replay diff:
+      # the same script as /verify. Replays from the committed cache, so no API
+      # key is needed.
+      - run: VERIFY_CARGO_FLAGS=--locked bash .claude/scripts/verify.sh
+      # The build without the terminal UI (spec 05, AC7).
+      - run: cargo clippy --locked --no-default-features --all-targets -- -D warnings
+      - run: cargo test --locked --no-default-features --quiet
+      - run: cargo tree --locked -e normal --no-default-features > tree.txt
+      # Passes only on grep's "no match" exit code 1: a match (0) or a grep
+      # error (2) fails the step (Decision 05.12).
+      - run: |
+          set -euo pipefail
+          rc=0
+          grep -qE '(ratatui|crossterm|ascii-dag) v' tree.txt || rc=$?
+          test "$rc" -eq 1
+
+  # The only job that compiles the release profile (Decision 05.6).
+  release:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      # Replays from the committed cache, so no API key is needed.
-      - run: cargo run --release -- --config pipeline.toml --replay --cache ci/baseline.jsonl > actual.txt
-      - run: diff ci/expected.txt actual.txt
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked
+      # Stripped size at most 10 MiB (spec 05, AC4).
+      - run: |
+          set -euo pipefail
+          T=$(mktemp)
+          strip -o "$T" target/release/dag-agent
+          size=$(stat -c %s "$T")
+          echo "stripped release binary: $size bytes" >> "$GITHUB_STEP_SUMMARY"
+          test "$size" -le 10485760
+      # The release binary just built replays the committed cache (spec 05,
+      # AC5). No API key is needed.
+      - run: |
+          set -euo pipefail
+          target/release/dag-agent --config pipeline.toml --replay --cache ci/baseline.jsonl > actual.txt
+          diff ci/expected.txt actual.txt
       # Benchmarks (spec 00): report only. No step compares a number with a
       # threshold; setup failures and an output mismatch still fail the job.
       - uses: actions/setup-python@v5
