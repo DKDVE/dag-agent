@@ -20,9 +20,10 @@ futures = "0.3"
 sha2 = "0.11"
 chrono = { version = "0.4", default-features = false, features = ["now"] }
 clap = { version = "4.6", features = ["derive"] }
-ratatui = "0.30"
-crossterm = "0.29"
-ascii-dag = "0.8"
+# Terminal UI crates, only with the `tui` feature.
+ratatui = { version = "0.30", optional = true }
+crossterm = { version = "0.29", optional = true }
+ascii-dag = { version = "0.8", optional = true }
 similar = "2.7"
 # Both already built for rig-core; direct use adds no crate.
 fastrand = "2.5"
@@ -37,6 +38,16 @@ proptest = "1.12"
 tokio = { version = "1.54", features = ["test-util"] }
 criterion = "0.5"
 tempfile = "3.27"
+
+[features]
+default = ["tui"]
+# The interactive terminal UI (`--ui`) and `dag_agent::ui`.
+tui = ["dep:ratatui", "dep:crossterm", "dep:ascii-dag"]
+
+# Drives the terminal UI, so it needs the `tui` feature.
+[[test]]
+name = "ui"
+required-features = ["tui"]
 
 [[bench]]
 name = "core"

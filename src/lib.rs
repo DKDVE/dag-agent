@@ -6,4 +6,5 @@ pub mod nodes;
 pub mod planner;
 pub mod replay;
 pub mod state;
+#[cfg(feature = "tui")]
 pub mod ui;
