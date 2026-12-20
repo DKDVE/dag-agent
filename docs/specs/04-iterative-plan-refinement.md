@@ -1,6 +1,6 @@
 # 04 — Iterative plan refinement
 
-**Status:** Ready to merge
+**Status:** Done
 **Backlog item:** 04 · **Depends on:** 02 (`plan --refine` uses the refined file's `[provider]`, Decision 02.9)
 
 ## What
