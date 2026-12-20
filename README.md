@@ -5,7 +5,7 @@
 **Describe a goal → get a validated pipeline → run it → replay it byte-identical → diff two runs in CI.**
 
 ![Rust 1.97.1+](https://img.shields.io/badge/rust-1.97.1%2B-orange?logo=rust)
-![Tests: 98 passing](https://img.shields.io/badge/tests-98%20passing-brightgreen)
+[![CI](https://github.com/DKDVE/dag-agent/actions/workflows/dag-agent.yml/badge.svg?branch=master)](https://github.com/DKDVE/dag-agent/actions/workflows/dag-agent.yml)
 ![Clippy: clean](https://img.shields.io/badge/clippy-clean-brightgreen)
 ![Unsafe: zero](https://img.shields.io/badge/unsafe-zero-blue)
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue)

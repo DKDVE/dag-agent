@@ -1,6 +1,11 @@
 name: dag-agent
 
-on: pull_request
+# Pushes to master too, so the README's status badge shows master's state
+# (spec 06, Decision 06.11).
+on:
+  pull_request:
+  push:
+    branches: [master]
 
 permissions:
   contents: read
