@@ -92,7 +92,17 @@ Recorded from the person's answers on 2026-12-18.
 
 ## Release-profile benchmarks
 
-Empty until this item is built (AC9).
+`env -u FREELLMAPI_API_KEY -u DAG_AGENT_API_KEY cargo bench --locked --bench core`, criterion's median point estimate (`target/criterion/<id>/new/estimates.json`, `median.point_estimate`). Machine: Intel Core i5-10300H, 8 threads, 7 GiB RAM, WSL2 Linux 6.6.87.2, x86_64. `rustc 1.100.1 (20ddd0171 2026-11-25)`.
+
+| Benchmark | Before: default release profile, commit `82498a7` | After: Decision 05.7 profile |
+|---|---|---|
+| `topological_sort` | 525.1 ns | — |
+| `cache_key` | 2,630.9 ns | — |
+| `replay_pipeline` | 352.9 µs | — |
+| `cache_lookup_1000/last` | 584.1 µs | — |
+| `cache_lookup_1000/first` | 890.9 µs | — |
+| `cache_lookup_1000_v1/last` | 1,140.6 µs | — |
+| `cache_lookup_1000_v1/first` | 1,704.2 µs | — |
 
 ## How
 
@@ -202,4 +212,8 @@ Branch `feat/05-toolchain-build-hygiene` from `master`. Each step ends with `car
 
 ### Measurements
 
-Empty until the build (steps 1, 3, 4).
+Same machine and `rustc` as the benchmarks. Clean build: a fresh `CARGO_TARGET_DIR`, `/usr/bin/time -f '%e s' cargo build --release --locked`. Stripped size: AC4's command.
+
+| Commit | Profile | Clean release build | Release binary | Stripped (AC4) |
+|---|---|---|---|---|
+| `82498a7` (before) | default release | 261.0 s | 18,302,944 bytes | 14,120,640 bytes |
