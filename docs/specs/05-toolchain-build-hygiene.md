@@ -1,6 +1,6 @@
 # 05 — Toolchain and build hygiene
 
-**Status:** Approved
+**Status:** Plan in review
 **Backlog item:** 05 · **Depends on:** 00's criterion benchmarks, for AC9 only (00's README numbers in turn wait for this item, Decision 00.5)
 
 ## What
@@ -81,7 +81,7 @@ Recorded from the person's answers on 2026-12-18.
 
 ## Open questions
 
-1. (plan stage) Decision 05.6 allows one release build in CI. If item 00's comparison job or AC9's benchmarks (the `bench` profile inherits `release`) run in CI, do they reuse the size-check job's binary, or does AC6's count say which jobs it covers?
+1. (plan stage) Decision 05.6 allows one release build in CI. If item 00's comparison job or AC9's benchmarks (the `bench` profile inherits `release`) run in CI, do they reuse the size-check job's binary, or does AC6's count say which jobs it covers? — Proposed answer in How, Design 5: they run in the `release` job and reuse its binary; `cargo bench` does not run in CI. For the person to confirm with the plan.
 
 ## Release-profile benchmarks
 
@@ -89,4 +89,106 @@ Empty until this item is built (AC9).
 
 ## How
 
-_Left empty until Status is `Approved`._
+### Design
+
+No source logic changes except the `tui` gate. Each change, and why:
+
+**1. `Cargo.toml` `[package]`: `rust-version = "1.97.1"` (AC1).** Equal to `rig` 0.47.2's declared minimum, the highest in the graph. Cargo then refuses an older toolchain naming dag-agent, not `rig`. No `rust-toolchain.toml` (Decision 05.2).
+
+**2. Minor-version pins (AC2).** Each bare major requirement becomes the major.minor that `Cargo.lock` resolves today, so the floor states what is really built and `--locked` still resolves the same versions:
+
+| Entry | Today | After | Locked version |
+|---|---|---|---|
+| `tokio` (deps) | `"1"` | `"1.54"` | 1.54.2 |
+| `serde` | `"1"` | `"1.0"` | 1.0.230 |
+| `serde_json` | `"1"` | `"1.0"` | 1.0.157 |
+| `anyhow` | `"1"` | `"1.0"` | 1.0.105 |
+| `thiserror` | `"2"` | `"2.0"` | 2.0.21 |
+| `clap` | `"4"` | `"4.6"` | 4.6.10 |
+| `similar` | `"2"` | `"2.7"` | 2.7.0 |
+| `proptest` (dev) | `"1"` | `"1.12"` | 1.12.0 |
+
+No pin is higher than the locked version, so nothing upgrades (Risks). The dev-dependency `tokio = "1.54"` already matches.
+
+**3. `[profile.release]` (AC8, AC9; Decision 05.7):**
+
+```toml
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true
+opt-level = "s"
+```
+
+No `panic` key, so the default `unwind` stays (Decision 05.3). `[profile.bench]` inherits `release`, so `cargo bench` measures this profile with no extra setting (AC9). The dev and test profiles are unchanged (Decision 05.4).
+
+**4. The `tui` feature (AC7; Decision 05.5).**
+
+- `Cargo.toml`: `ratatui`, `crossterm` and `ascii-dag` become `optional = true`; `[features] default = ["tui"]`, `tui = ["dep:ratatui", "dep:crossterm", "dep:ascii-dag"]`. `ascii-dag` is used only by the TUI (`src/ui/widgets.rs:5`; `grep -rn ascii_dag src tests benches` finds nothing outside `src/ui/`), so the What's "pulls in no terminal UI crates" includes it. The `dep:` form keeps the crate names from becoming features of their own, so `tui` is the only public feature.
+- `src/lib.rs`: `#[cfg(feature = "tui")] pub mod ui;`. Nothing outside `src/ui/` uses `ui` except `src/main.rs`; `src/ui/` only imports from other modules, never the reverse (checked with `grep -rn 'crate::ui\|ui::' src`, 2026-12-20). The only crate-private item it uses, `nodes::user_message`, is also used by `nodes::llm`, so no `dead_code` warning appears without the feature; clippy with `--no-default-features` confirms it (step 4).
+- `src/main.rs`: the `use dag_agent::ui::{self, UiOptions}` line and the `if cli.ui { … ui::run(…) }` block (`src/main.rs:29`, `161-173`) get `#[cfg(feature = "tui")]`. The `--ui` argument stays defined in both builds, so the `conflicts_with_all = [..., "ui", ...]` lists on `--validate`, `--diff` and `--strict` keep naming a real argument; without the feature it is hidden from `--help` with `#[cfg_attr(not(feature = "tui"), arg(hide = true))]`. A new function `reject_ui_without_tui(cli: &Cli)`, `#[cfg(not(feature = "tui"))]`, runs right after `Cli::parse()`: if `cli.ui` is set it calls `Cli::command().error(ErrorKind::InvalidValue, "--ui needs the `tui` feature; this binary was built without it (rebuild with default features)").exit()`. clap's `Error::exit` prints to stderr and exits with code 2 for every non-help error kind, the same code clap uses for other usage errors (`tests/cli.rs:201-210` checks 2 for conflicting flags). It runs before the pipeline is loaded, so a bad `--config` cannot hide it. The imports it needs, `use clap::CommandFactory;` and `use clap::error::ErrorKind;`, carry the same `#[cfg(not(feature = "tui"))]`, so the default build gets no unused-import warning.
+- Tests that drive the TUI: `tests/ui.rs` gets a `[[test]] name = "ui"`, `required-features = ["tui"]` entry in `Cargo.toml` (path inferred), so cargo skips it without the feature. `tests/per_node_hashing.rs` mixes TUI and non-TUI tests. Moving into one `#[cfg(feature = "tui")] mod tui { use super::*; … }` at the bottom of the file: `CountingExecutor` (lines 129-146, used only by the harness), the `Ui` harness holding `Terminal<TestBackend>` (from line 150), the three TUI tests (`cli_and_tui_write_same_components`, `newer_version_is_refused_by_tui_replay`, `newer_version_blocks_tui_live_run`), and every import only they use: `crossterm` (13), `dag_agent::ui` (19), `ratatui` (20-21), and (no non-TUI test uses them, checked 2026-12-20) `HashMap` (4), `AtomicUsize`/`Ordering` (8), `Arc` (9), `Duration` (10), `async_trait` (12), `NodeSpec` (14) and `NodeError`/`NodeExecutor`/`NodeResponse` (15). Where a `use` line serves both, it is split between the file and the module. `cargo clippy --no-default-features --all-targets -- -D warnings` (step 4) proves nothing is left unused. The other tests still run without the feature. Test names change only by the `tui::` prefix.
+
+**5. CI (AC4, AC6; Decisions 05.4, 05.6).** `.github/workflows/dag-agent.yml` keeps `on: pull_request` and `permissions: contents: read`, and gets two jobs:
+
+- `check`, a matrix over `toolchain: ["1.97.1", stable]`, `fail-fast: false`. Steps: checkout; `dtolnay/rust-toolchain@master` with `toolchain: ${{ matrix.toolchain }}` and `components: rustfmt, clippy`; `Swatinem/rust-cache@v2` (keyed per toolchain by default) to contain build time; then
+  1. `VERIFY_CARGO_FLAGS=--locked bash .claude/scripts/verify.sh`. This is the contributor's `/verify` itself (fmt, clippy, tests, replay diff on the dev build), so the common gate cannot drift apart, and `--locked` fails on lockfile drift (AC2). CI also runs the `--no-default-features` checks below, which `/verify` does not; `verify.sh` is left unchanged so `/verify` stays fast, and README's build section names `cargo test --no-default-features` for contributors who touch the gate.
+  2. `cargo clippy --locked --no-default-features --all-targets -- -D warnings` and `cargo test --locked --no-default-features --quiet` (AC7: the build without the TUI compiles, lints and runs `ui_without_tui_feature_is_rejected`).
+  3. `cargo tree --locked -e normal --no-default-features > tree.txt` as its own step, then `! grep -E '(ratatui|crossterm|ascii-dag) v' tree.txt` (AC7). Two steps, so a failing `cargo tree` fails the job instead of being turned into a pass by `!`.
+- `release`, stable only, the one job that compiles with `--release` (Decision 05.6). Steps: checkout; `dtolnay/rust-toolchain@stable`; `Swatinem/rust-cache@v2`; `cargo build --release --locked`; the size step `T=$(mktemp) && strip -o "$T" target/release/dag-agent && size=$(stat -c %s "$T") && echo "stripped release binary: $size bytes" >> "$GITHUB_STEP_SUMMARY" && test "$size" -le 10485760` (AC4); the replay and diff, running the binary just built directly (`target/release/dag-agent --config pipeline.toml --replay --cache ci/baseline.jsonl > actual.txt`, then `diff ci/expected.txt actual.txt`), so no second build can happen (AC5; the `cargo run --release` form other specs cite gives the same output); then all of item 00's steps (`actions/setup-python`, the `/usr/bin/time` install, the three `bench/compare.py` runs and the `if: always()` summary step, `.github/workflows/dag-agent.yml:17-27`), moved here unchanged, which already read `target/release/dag-agent` and never call cargo (`bench/compare.py:121-127`).
+
+  This answers Open question 1: item 00's comparison steps run in the `release` job and reuse its binary, and `cargo bench` does not run in CI (AC9's numbers are recorded in this spec from a local run), so exactly one job compiles the release profile. The `check` job's `cargo test` does not build `benches/core.rs` (bench targets default to `test = false`), and its `clippy --all-targets` checks benches in the dev/test profile, not release.
+
+**6. Docs.** `README.md:7` badge `1.97+` becomes `1.97.1+` to match `README.md:33` and `rust-version`. `README.md` gains two lines: `cargo build --no-default-features` builds without the TUI, and `cargo test --no-default-features` checks that build (CI runs it; `/verify` does not). CLAUDE.md already says 1.97.1+; unchanged.
+
+### Files touched
+
+- `Cargo.toml`: `rust-version`, pins, `[features]`, optional TUI deps, `[profile.release]`, `[[test]] name = "ui"`.
+- `src/lib.rs`, `src/main.rs`: `tui` gates and `reject_ui_without_tui`.
+- `tests/cli.rs`: new test. `tests/per_node_hashing.rs`: TUI tests moved into a gated module.
+- `.github/workflows/dag-agent.yml`: rewritten as above.
+- `README.md`: badge and two lines.
+- This spec: measurements, benchmarks, ticks.
+
+Public API changes: `dag_agent::ui` exists only with the `tui` feature (on by default, so default users see no change). New Cargo feature `tui`. No other public item changes. CLI: unchanged with default features; without them `--ui` is hidden and exits 2.
+
+### Test plan
+
+| AC | Proof |
+|---|---|
+| AC1 | `cargo metadata --format-version 1 --no-deps \| jq -r '.packages[0].rust_version'` prints `1.97.1`; `test ! -e rust-toolchain.toml && test ! -e rust-toolchain`. Locally, `RUSTUP_TOOLCHAIN=1.97.1 VERIFY_CARGO_FLAGS=--locked bash .claude/scripts/verify.sh` exits 0 (step 6), the same check CI's 1.97.1 job runs. |
+| AC2 | The `jq … \| grep -E '^\^?[0-9]+$'` command prints nothing; `cargo build --locked` exits 0; `git diff master -- Cargo.lock` is empty. |
+| AC3 | `/verify` exits 0. |
+| AC4 | AC4's command on a clean `cargo build --release` prints ≤ 10485760; the number is recorded below. CI's size step repeats it. |
+| AC5 | `cargo run --release -- --config pipeline.toml --replay --cache ci/baseline.jsonl \| diff ci/expected.txt -` prints nothing. |
+| AC6 | Not provable locally: needs the CI log of a pull request, which only a person opens. Locally, the workflow is checked with `actionlint` if installed (it is not on this machine today), otherwise by review. Left unticked for the person. |
+| AC7 | New `tests/cli.rs::ui_without_tui_feature_is_rejected`, `#[cfg(not(feature = "tui"))]`: runs the binary with `--config pipeline.toml --ui`, asserts exit code 2 and that stderr contains `tui`. Run by `cargo test --no-default-features --test cli`. Plus AC7's `cargo tree` count (and the same grep for `ascii-dag v`) and `cargo build --no-default-features`; `tests/ui.rs` and the `per_node_hashing::tui::*` tests pass with default features. |
+| AC8 | `grep -n 'panic *= *"abort"' Cargo.toml` prints nothing. |
+| AC9 | `grep -A5 '^\[profile.release\]' Cargo.toml` shows the four keys; `env -u FREELLMAPI_API_KEY -u DAG_AGENT_API_KEY cargo bench --bench core` exits 0; the "Release-profile benchmarks" section lists `topological_sort`, `cache_key`, `replay_pipeline`, `cache_lookup_1000/last`, `cache_lookup_1000/first` (item 00's How, step 1) and also the `cache_lookup_1000_v1/*` pair the bench file has, each with its median. |
+
+No proptest invariants: no algorithm changes. Existing proptests for the topological sort keep running in both CI jobs' `cargo test`.
+
+### Cache format and determinism
+
+Nothing in the cache format, key computation or engine changes. Old `ci/baseline.jsonl` files replay unchanged: AC5 checks it on the release build, and `/verify` on the dev build, on both toolchains in CI. Compiler settings (LTO, `opt-level`) do not change program semantics; the byte-identical replay is the check.
+
+### Binary size and build time
+
+No dependency is added; the build without `tui` removes three (`ratatui`, `crossterm`, `ascii-dag`) and the dependencies only they use. Per CLAUDE.md the plan does not estimate size: step 1 measures the stripped release binary and the clean `cargo build --release` wall time on master before any change, step 3 and step 4 measure them after, and all numbers go in the "Measurements" section below with the commit and `rustc --version`. Release build time is expected to rise with fat LTO and one codegen unit (Risks); it is measured, and contained by CI building release once (Decision 05.4).
+
+### Ordered steps
+
+Branch `feat/05-toolchain-build-hygiene` from `master`. Each step ends with `cargo check` and a commit.
+
+1. **Measure the baseline.** On master, `cargo clean && time cargo build --release`; stripped size by AC4's command; `cargo bench --bench core` medians on the current (default) release profile. Record in "Measurements" and "Release-profile benchmarks" (as the "before" column). Commit `docs(specs): record item 05 baseline measurements`.
+2. **Toolchain and pins (AC1, AC2).** `rust-version`, the pin table, README badge. Check: AC1 and AC2 commands, `cargo build --locked`, empty `Cargo.lock` diff. Commit `build: declare rust-version 1.97.1 and pin deps to minor versions`.
+3. **Release profile (AC4, AC5, AC8, AC9 first half).** Add `[profile.release]`. Clean release build, time it, AC4 size, AC5 diff; record. Commit `build: size-optimised release profile`.
+4. **`tui` feature (AC7).** First the failing test `ui_without_tui_feature_is_rejected`. Before the gate exists, `--ui` reaches `ui::run` (`src/main.rs:166`); with no terminal it fails with exit 1 and a terminal error, not 2. Run that outer `cargo test` as `setsid timeout 30 cargo test --no-default-features --test cli ui_without_tui_feature_is_rejected`: `setsid` removes the controlling terminal, so crossterm cannot fall back to `/dev/tty` and hang (the child's stdin is already null from `Command::output()`). Until `[features]` exists, `cfg(feature = "tui")` raises `unexpected_cfgs`; this is expected and gone by the step's commit. Then the Cargo features, `lib.rs`/`main.rs` gates, `[[test]] name = "ui"` and the `per_node_hashing` module move. Check: `cargo test` (default), `cargo test --no-default-features`, `cargo clippy --all-targets --no-default-features -- -D warnings`, AC7's `cargo tree` count, `cargo build --no-default-features`. Re-measure the default release size (it should be unchanged by the gate) and record. Commit `feat(build): make the terminal UI a default-on tui feature`.
+5. **CI (AC6).** Rewrite the workflow as in Design 5; `actionlint` if available. Commit `ci: run the full gate on Rust 1.97.1 and stable, release build once`.
+6. **Minimum toolchain locally.** `rustup toolchain install 1.97.1 --profile minimal -c rustfmt,clippy`, then `RUSTUP_TOOLCHAIN=1.97.1 VERIFY_CARGO_FLAGS=--locked bash .claude/scripts/verify.sh` and the two `--no-default-features` commands. The likely failure is a lint name that exists only on newer toolchains, used in `#[allow]`/`#[expect]`, which raises `unknown_lints` on 1.97.1 and fails `-D warnings`. If the install needs network that is unavailable, say so in the hand-off and leave it to CI. Fix anything it finds in its own commit.
+7. **Benchmarks on the new profile (AC9).** `cargo bench --bench core` with the API keys unset; record medians, machine, commit and `rustc --version` next to step 1's numbers. Commit `docs(specs): record release-profile benchmarks`.
+8. `/verify`, rust-reviewer on `git diff master...HEAD`, tick proven ACs, `Ready to merge`.
+
+### Measurements
+
+Empty until the build (steps 1, 3, 4).
