@@ -245,6 +245,36 @@ During a run, the cache sits in front of the LLM executor: a hit never reaches t
 | LLM calls | Every call goes through `ResponseCache`: pipeline runs and `plan`, `--dry-run` included |
 | DAG source | Static TOML (v1), LLM-generated via `plan` (v1.5) |
 
+## Performance
+
+dag-agent is compared with two Python programs that do the same offline work on `pipeline.toml`: `minimal`, which uses only the standard library, and `idiomatic`, which uses langgraph and openai. The method is in [bench/README.md](bench/README.md).
+
+| Metric | `dag-agent` | `minimal` | `idiomatic` |
+| --- | ---: | ---: | ---: |
+| Start-up time (fresh process, warm file cache), `--validate`, median | 2.72 ms | 43.50 ms | 1,291.93 ms |
+| Start-up time (fresh process, warm file cache), `--replay`, median | 2.99 ms | 44.12 ms | 1,325.30 ms |
+| Peak RSS, `--replay` (max over runs) | 7,241,728 B (6.9 MiB) | 19,042,304 B (18.2 MiB) | 97,005,568 B (92.5 MiB) |
+| Installed size (dag-agent: stripped binary; Python: own files + venv) | 7,840,736 B (7.5 MiB) | 26,593 B (26.0 KiB) | 93,479,735 B (89.1 MiB) |
+| Python interpreter installation (`/opt/hostedtoolcache/Python/3.13.18/x64`) | n/a | 333,399,251 B (318.0 MiB) | 333,399,251 B (318.0 MiB) |
+
+Start-up time is a fresh process with a warm file cache, not a cold start; medians of 50 runs after 3 discarded warm-up runs, and no run touches the network. The minimal baseline's own files are 26 KiB, but it needs a Python interpreter (318 MiB here); dag-agent needs nothing else.
+
+A live run is dominated by network-bound LLM latency, which Rust does not change; these numbers cover only the work around the calls: start-up, replay, memory and size.
+
+The table was produced by:
+
+```bash
+cargo build --release && python3 bench/compare.py --binary target/release/dag-agent
+```
+
+Runner (GitHub Actions `ubuntu-latest`, 2026-12-20, commit `78c9d34`, [CI run](https://github.com/DKDVE/dag-agent/actions/runs/50645472159/attempts/2#summary-156284251182)):
+
+- CPU: AMD EPYC 7763 64-Core Processor, 2 cores
+- Memory: 8,316,989,440 B (7.7 GiB)
+- OS: Ubuntu 26.04.1 LTS (kernel 7.0.0-1024-azure)
+- Rust: rustc 1.100.1 (20ddd0171 2026-11-25)
+- Python (runs the baselines): 3.13.18
+
 ## CI Integration
 
 ```yaml
