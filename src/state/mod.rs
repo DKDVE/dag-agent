@@ -8,3 +8,4 @@ pub struct RunContext {
     /// Only nodes without inputs are shown the document.
     pub document: Option<String>,
 }
+fn  ugly( ){}
