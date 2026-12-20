@@ -3,8 +3,8 @@
 mod error;
 
 use std::collections::{BTreeMap, HashMap};
-use std::fs::OpenOptions;
-use std::io::Write;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
 use async_trait::async_trait;
@@ -312,6 +312,10 @@ impl ResponseCache {
     /// Stores `response` under `key` by appending one line to the file, in
     /// format version [`FORMAT_VERSION`].
     ///
+    /// If the file ends mid-line, as after a crash cut its last line short,
+    /// the new line starts with a newline, so the fragment stays a malformed
+    /// line of its own and the new line can be read.
+    ///
     /// The node ID, the key's parts, the upstream hashes and who served the
     /// response, if anyone, are recorded in the line for readers of the file;
     /// lookups only use the key itself.
@@ -348,16 +352,35 @@ impl ResponseCache {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            OpenOptions::new()
+            let mut file = OpenOptions::new()
+                .read(true)
                 .create(true)
                 .append(true)
-                .open(path)?
-                .write_all(&line)
+                .open(path)?;
+            if ends_mid_line(&mut file)? {
+                line.insert(0, b'\n');
+            }
+            file.write_all(&line)
         })
         .await
         .map_err(std::io::Error::from)??;
         Ok(())
     }
+}
+
+/// Returns whether `file` is non-empty and its last byte is not a newline,
+/// as after a crash cut a line short.
+///
+/// In append mode a seek only moves where reads happen; writes still go to
+/// the end of the file.
+fn ends_mid_line(file: &mut File) -> std::io::Result<bool> {
+    if file.metadata()?.len() == 0 {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::End(-1))?;
+    let mut last = [0u8; 1];
+    file.read_exact(&mut last)?;
+    Ok(last[0] != b'\n')
 }
 
 /// Returns the SHA-256 of `text` in lowercase hexadecimal.
