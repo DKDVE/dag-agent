@@ -1,6 +1,6 @@
 # 06 — `cargo publish` readiness
 
-**Status:** Plan approved
+**Status:** In progress
 **Backlog item:** 06 · **Depends on:** 01 (`ResponseCache::key_for`), 02, 03, 05
 
 ## What
@@ -210,6 +210,15 @@ Recorded from the person's answers.
 - **06.10 Test helpers:** copying the ~95 lines of test helpers into the moved test files, instead of sharing them, is approved: test code must not enter the published API.
 - **06.11 README badge:** replace the hard-coded "Tests: 98 passing" badge with the CI workflow's status badge, since crates.io shows the README and a fixed count goes stale with every PR (step 8). The workflow also runs on `push: branches: [master]`, and the badge uses `?branch=master`, so it shows `master`'s status, not the latest PR's.
 - **06.12 AC1:** the permission rule blocking `cargo publish` stays. Claude runs `cargo package` during the build; the person runs `cargo publish --dry-run` at `Ready to merge` and pastes the output, and Claude ticks AC1 from it.
+
+### Measurements
+
+Stripped release binary (`cargo build --release` then `strip -o "$T" target/release/dag-agent && stat -c %s "$T"`), x86_64 Linux (WSL2), rustc 1.100.1:
+
+| Build | Before (`master`, `295ab07`) | After (branch) |
+|---|---|---|
+| default features | 7,839,208 bytes | (step 10) |
+| `--no-default-features` | 7,481,264 bytes | (step 10) |
 
 ### Not done by this plan
 
