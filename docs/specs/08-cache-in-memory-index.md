@@ -1,6 +1,6 @@
 # 08 — Load the cache once (in-memory index)
 
-**Status:** Approved
+**Status:** Plan in review
 **Backlog item:** 08 · **Depends on:** 01 (format versions and the newer-line check, AC9 of item 01) — met: item 01 is `Done`
 
 ## What
@@ -110,4 +110,200 @@ Recorded from the person's answers on 2026-12-20.
 
 ## How
 
-_Left empty until Status is `Approved`._
+Line numbers below are from `master` at `4ad160d`, the commit that approved this spec; the citations in the approved sections still hold there.
+
+### Measurement that settles AC1's stop rule
+
+AC1 and Decision 08.2 say the plan stops if 20 µs cannot be met with the line read back from disk. A throwaway prototype (not committed: a `main` that writes the synthetic file, then times 20,000 calls of the hit as described, and 50 full loads with a `BufReader` and `read_until`, each with `std::time::Instant`; same release profile as `Cargo.toml`, same synthetic version 1 lines as `benches/core.rs:156-176`, this machine, `rustc 1.100.1`, 2026-12-20) timed one hit as the build will do it: open the file by path, seek to the recorded offset, read the line's bytes, parse it as a cache entry and compare the key. 20,000 iterations each:
+
+| Hit path | 1,000-line file | 10,000-line file |
+|---|---|---|
+| Synchronous `std::fs` read on the calling thread | 3.16 µs | 3.21 µs |
+| The same read inside one `tokio::task::spawn_blocking` (current-thread runtime, as the benches use) | 59.34 µs | 59.55 µs |
+| The same, multi-thread runtime | 57.74 µs | 57.56 µs |
+
+The same prototype loaded the 1,000-line file (buffered, line by line, full parse, building the index) in 1,453.6 µs per load, against `cache_lookup_1000_v1/first` = 1,544.0 µs on the release profile (item 05's table), so AC2's 1.2 × bound looks reachable; the 10,000-line load took 14.5 ms.
+
+Conclusion: reading the line back meets 20 µs only if the hit reads synchronously on the task that calls `get`; a hop to the blocking pool alone costs about three times the budget, and `tokio::fs` makes one hop per operation (open, seek, read). The plan therefore reads hits synchronously (Design 4) and does not stop. The real numbers come from `cargo bench` in step 7; if they miss 20 µs there, the build stops and reports them, as AC1 says.
+
+### Design
+
+**1. Shared run state behind `ResponseCache` (Open question 1).** `ResponseCache` becomes
+
+```rust
+#[derive(Clone)]
+pub struct ResponseCache {
+    path: PathBuf,
+    run: Arc<RunState>,
+}
+
+struct RunState {
+    /// Serialises loads, so concurrent first lookups read the file once.
+    load: tokio::sync::Mutex<()>,
+    /// Locked only in synchronous code, never across an `.await`.
+    state: std::sync::Mutex<State>,
+}
+
+struct State {
+    loaded: bool,          // a load of an existing file succeeded (AC3)
+    wrote: bool,           // a `put` of this run succeeded (Decision 08.6)
+    index: Index,          // key -> position of its latest line
+}
+```
+
+Clones share `run`, so within one run every clone sees one index and one loaded state (AC3, Risks "Clones must share one snapshot"). `Arc` plus two locks keeps the type `Send + Sync` for the tasks the TUI spawns (`src/ui/runner.rs:44`). Why two locks: the load awaits a blocking task, so the lock that serialises loads must be `tokio::sync::Mutex` (CLAUDE.md: no `std` guard across `.await`); the index is touched by `put`'s blocking task, which cannot await a tokio lock, and by `get`, which only copies one position out, so it is a `std::sync::Mutex` that is never held across an `.await`. A poisoned `std` lock becomes `ReplayError::IoError(io::Error::other("cache index lock poisoned"))` (Constraints: a poisoned lock becomes a `ReplayError`; no new variant needed).
+
+`Debug` is written by hand and shows `path`, `loaded`, `wrote` and the number of index entries, not the entries; it reads them with `try_lock` and prints `<locked>` when the lock is held or poisoned, so it cannot deadlock and needs no `unwrap`; so a `{:?}` of a cache with 10,000 keys stays one line. `ResponseCache::new` stays synchronous and infallible (Risks "Loading needs async"): it builds an empty, unloaded `RunState`. No caller of `new` changes.
+
+**2. A TUI run starts afresh (Decision 08.5).** New public method:
+
+```rust
+/// Returns a cache on the same path that has not read the file yet, for a
+/// new run. Its clones share its state; `self` and its clones are unaffected.
+pub fn new_run(&self) -> Self
+```
+
+`App::start_run` (`src/ui/mod.rs:309-327`) calls `let cache = self.cache.new_run();` once and hands clones of that to the pre-run check and the executor (today `src/ui/mod.rs:312-313` clone `self.cache` twice). So the two clones of one run share a load (AC3: `check_version` does not read the file again), and the next run reads the file afresh (AC8). `self.cache` itself never loads. CLI paths need no change: each invocation builds one `ResponseCache` (`src/main.rs:220`, `src/main.rs:310-313`), which is one run.
+
+**3. The index (`src/replay/index.rs`, new private module).**
+
+- `type Index = HashMap<IndexKey, Pos>`; `struct Pos { offset: u64, len: u64 }` (the line's first byte and its length without the newline); `struct IndexKey([u8; 32])`.
+- `IndexKey::of(key: &str)`: a key of 64 lowercase hex characters, which is what `ResponseCache::key` returns (`src/replay/mod.rs:199`), is decoded to its 32 bytes; any other key (version 0 lines and tests may hold any string) is hashed with SHA-256 (`sha2` is already a dependency). Raw bytes instead of the 64-character `String`, per Risks "The index itself must fit": an entry is 48 bytes plus hashbrown's control byte, so 10,000 entries are a 16,384-bucket table of about 800 KiB, about 1.2 MiB at the peak of the last resize, under AC10's 2 MiB. If two different keys ever mapped to one `IndexKey`, the hit's key check (Design 4) would report an error, never return the other key's response. If AC10's measurement fails, the fallback is a 16-byte `IndexKey` (first half), measured again; nothing else changes.
+- `insert_latest(index, key, pos)`: keeps the entry with the larger `offset`. This is how "last line wins" holds whatever the order in which loads and `put`s reach the index (AC4, Risks "Concurrent puts within a layer"). Accepted edge: if the file is deleted after a load and a `put` recreates it, the new line starts at a smaller offset than the stale entry, so the stale entry stays and a hit on that key reports the file changed (an error, never a wrong response).
+- `load(path) -> Result<Loaded, LoadError>`, synchronous, run in `spawn_blocking`: opens the file, reads it with a `BufReader` (8 KiB buffer) line by line with `read_until(b'\n')` into one reused `Vec<u8>`, tracking each line's byte offset. Each line goes through `CacheEntry::from_json_line` (`src/replay/mod.rs:117-128`), so the index follows exactly today's rules: a valid line is inserted with `insert_latest`; `LineError::Malformed` is skipped; the first `LineError::Newer` stops the load and returns its line number (counted from 1) and version. Only one line is ever held in memory (Risks "The load must not hold the whole file"). Results: `Ok(index)`, `Err(LoadError::Io(io::Error))` (missing or unreadable, at open or while reading), `Err(LoadError::Newer { line, found })`.
+
+**4. `get` (`src/replay/mod.rs:257-279`).**
+
+1. `ensure_loaded` (below).
+2. Lock `state`, copy out `index.get(&IndexKey::of(key))`, unlock. `None` is `Ok(None)` without touching the file (AC3: an unknown key after a successful load is a miss even if the file is gone).
+3. On `Some(pos)`: read the line synchronously on the calling task with `std::fs`: `File::open(&self.path)`, `seek(SeekFrom::Start(pos.offset - 1))` and `read_exact` of `pos.len + 1` bytes (or from 0 and `pos.len` bytes when `pos.offset == 0`), check that the extra first byte is `\n`, then `CacheEntry::from_json_line` on the rest and `entry.key == key`. Any failure (open fails, short read, no newline before the line, line not a valid entry, other key) is `ReplayError::FileChanged` naming the file (AC3, Decisions 08.2, 08.4, 08.6). Otherwise `Ok(Some(entry.response))`.
+
+The newline check covers a file that ended in a line cut short by a crash (AC6): a `put` then appends its line onto that partial line, so on disk the two form one physical line, which a fresh load skips as malformed. Without the check this run would return its own line while a fresh process would not, against the Constraints' "a fresh process and a long-lived one return the same response"; with it the hit is an error, never a response a fresh process would not give. Pinned by `tests/cache_index.rs::own_line_after_unterminated_line_is_an_error`.
+
+Why synchronous: the measurement above (3.2 µs on the thread versus about 58 µs through `spawn_blocking`). The read is one `open`, one `seek` and one read of one line, a few microseconds on a local file, which is shorter than one hop to the blocking pool. A comment at the call says so and cites this section. Opening by path on each hit is what makes a deleted file an error (Decisions 08.4, 08.6).
+
+**`ensure_loaded`:** if `state.loaded`, return at once (one uncontended lock). Otherwise take `run.load`, check `loaded` again (another clone may have loaded meanwhile), note `wrote_before = state.wrote` and drop that `std` guard before any `.await` (CLAUDE.md), run `index::load` in `spawn_blocking`, then:
+
+- `Ok(loaded)`: lock `state`, fold the entries `put` already made into `loaded` with `insert_latest` (usually none, so the table is moved, not copied), store it, set `loaded = true`.
+- `Err(Io)`: if `wrote_before`, the run knows a line it can no longer read: `ReplayError::FileChanged` (Decision 08.6, AC3 `line_written_before_first_load_then_deleted_is_an_error`). Otherwise `Ok(())` with `loaded` still false, so the next use reads the file again (AC3 "missing file is not remembered", AC6). `wrote_before` is read before the load starts so that a `put` that creates the file while the load is reading cannot turn a correct miss into an error.
+- `Err(Newer { line, found })`: `ReplayError::NewerVersion` with that line, `loaded` still false (AC3 "failed load is retried", AC5: the first newer line in the file).
+
+**5. `check_version` (`src/replay/mod.rs:292-301`) becomes `ensure_loaded` (Open question 1).** It keeps its name and signature, so `src/ui/runner.rs:46` is unchanged. After a successful load it returns `Ok(())` without reading (AC3). On a missing file it passes while the run has not written (today's behaviour, `src/replay/mod.rs:293-295`); in a run that wrote a line before its first load and then finds the file gone it returns `FileChanged`, the same answer `get` gives (the sub-question of Open question 1; no current caller reaches that state). Its doc comment says it reads the file at most once per run. `first_newer` (`src/replay/mod.rs:141-147`) loses its last callers and is removed; `probe_version` stays (used by `from_json_line`).
+
+**6. `put` (`src/replay/mod.rs:324-360`) records where its line landed (Open question 2, Risks "`put` must learn where its line landed").** The blocking task keeps today's single `write_all` on an append-mode file (`src/replay/mod.rs:351-355`). After it, `(&file).stream_position()` gives the end of the line just written: with `O_APPEND` the kernel moves the file offset to the end of this write, whatever other appenders do, so `offset = end - line.len()`. Then, still inside the blocking task, it locks `state`, calls `insert_latest(key, Pos { offset, len: line.len() - 1 })` and sets `wrote = true`. Consequences:
+
+- A `put` whose write fails returns before touching the index, so its response is never returned (AC7 `failed_put_is_not_returned`).
+- The index update runs in the same blocking task as the write, so a node cancelled by its timeout after the write started still has its line indexed when the write succeeds, and not indexed when it fails (Open question 2): the index holds the response exactly when the file holds the line. This needs no new AC; it is pinned by the unit test `replay::tests::dropped_put_is_still_indexed` (Test plan). Whether to add an AC for it is the person's call at plan approval.
+- A `put` before the first load inserts into the unloaded index; the load later folds it in with `insert_latest`, so AC4's "put overrides loaded line" holds in either order (Open question 1).
+- A line another process appends at the same instant cannot shift this offset (the position comes from this write), and if a `write_all` were ever split by the kernel and interleaved, AC3's key check turns the bad position into an error, never a wrong response.
+
+**7. Error (`src/replay/error.rs`).** New variant:
+
+```rust
+/// The cache file changed during the run: a line the run knows is gone or
+/// holds another key. Run again to read the file afresh.
+#[error("cache file `{}` changed during this run ({detail}); run again to read it afresh", path.display())]
+FileChanged {
+    /// The cache file.
+    path: PathBuf,
+    /// What was found instead of the expected line.
+    detail: String,
+},
+```
+
+`detail` is one of "it can no longer be opened: {io error}", "the line at byte {offset} can no longer be read: {io error}", "the line at byte {offset} no longer holds the expected key", "the line at byte {offset} does not start a line: it follows an unterminated line, or the file changed" (the newline check of Design 4 cannot tell these apart). `From<ReplayError> for NodeError` maps it to `NodeError::ValidationError` with the whole message, like `NewerVersion` (`src/replay/error.rs:61-63`): the input file is at fault and the user must see which one. The `From` impl's doc comment (`src/replay/error.rs:55-60`) is updated to name both variants. `ReplayError` is not `#[non_exhaustive]`, so the new variant is a breaking change for code matching it exhaustively outside the crate; the crate is unpublished (item 06 is later), so this is noted, not contained.
+
+**8. Benchmarks (`benches/core.rs`).** `bench_lookup_group` takes the line count and the cases. Existing IDs stay (AC1). Added: `cache_lookup_10000_v1/first` (10,000 version 1 lines, one case) and `cache_load_1000_v1` (each iteration builds `ResponseCache::new` on the 1,000-line version 1 file and answers its first-line lookup, AC2; `new`'s `create_dir_all` on an existing directory is part of what is timed, as it is part of every real run's first lookup). The doc comment at `benches/core.rs:136-142`, which says the scan makes the first line the worst case, is rewritten: after this item the lookup groups measure index hits (one line read back) and `cache_load_1000_v1` measures the one full read. The file header's ID list (`benches/core.rs:8-10`) gains the two new IDs.
+
+**9. AC10 script (`bench/cache_rss.py`, new).** Python 3 standard library only, like `bench/compare.py`. `python3 bench/cache_rss.py [--binary target/release/dag-agent] [--runs 5]`: in a temporary directory it writes `cache_10.jsonl` (7 synthetic version 1 lines with 4,096-byte responses, then the 3 lines of `ci/baseline.jsonl`) and `cache_10000.jsonl` (9,997 synthetic lines, then the same 3), checking that no synthetic key equals a baseline key; runs AC10's command (`/usr/bin/time -v <binary> --config pipeline.toml --replay --cache <file>`, `FREELLMAPI_API_KEY` and `DAG_AGENT_API_KEY` removed from the environment) `--runs` times per file; fails if any stdout differs from `ci/expected.txt`; prints each median "Maximum resident set size" in KiB and the difference. The files are generated, never committed. On `master` each of the replay's 3 lookups reads the 40 MiB file whole (`src/replay/mod.rs:258`), so `master`'s number is recorded for reference only.
+
+**10. Docs.** `README.md` and `bench/README.md`: any text that says a lookup reads the file is updated in step 6 (`grep -n -i 'cache' README.md bench/README.md` at that step). CLAUDE.md unchanged.
+
+### Files touched
+
+- `src/replay/mod.rs`: `ResponseCache` fields, `new_run`, `get`, `check_version`, `put`, `ensure_loaded`, the hit read; `first_newer` removed; unit tests added.
+- `src/replay/mod.rs` also gains `mod index;`.
+- `src/replay/index.rs` (new, private): `Index`, `IndexKey`, `Pos`, `insert_latest`, `load`; unit tests.
+- `src/replay/error.rs`: `ReplayError::FileChanged` and its `From` arm.
+- `src/ui/mod.rs`: `start_run` uses `new_run`.
+- `benches/core.rs`: two new benchmarks, doc comments.
+- `bench/cache_rss.py` (new); `bench/README.md`: one paragraph on running it.
+- `tests/cache_index.rs` (new), `tests/ui.rs`, `tests/per_node_hashing.rs`: new tests.
+- This spec: Benchmarks and Memory sections, ticks.
+
+Public API changes: new `ResponseCache::new_run(&self) -> ResponseCache`; new variant `ReplayError::FileChanged { path, detail }`; `ResponseCache::get` and `check_version` keep their signatures with changed docs (snapshot per run, file changed is an error); `ResponseCache` stays `Clone`, `Debug`, `Send + Sync`. CLI flags and output: unchanged, apart from the new error message when a cache file changes during a run.
+
+### Test plan
+
+New tests are written first and fail before the step that makes them pass. Each test in `tests/cache_index.rs` builds its file in a `tempfile` directory with helpers that write version 1 lines with chosen keys.
+
+| AC | Tests |
+|---|---|
+| AC1 | `cargo bench` filter `cache_lookup_`, release profile, `master` then branch; medians in Benchmarks, each ≤ 20 µs. |
+| AC2 | Filter `cache_load_1000_v1` on the branch and `cache_lookup_1000_v1/first` on `master`, same session; branch median ≤ 1.2 × `master`'s. |
+| AC3 | `tests/cache_index.rs::appended_lines_are_not_seen` (load, append a line by hand, its key misses on the cache and on a clone); `::newer_line_after_load_is_not_seen` (load, append a version 2 line, a loaded key still hits, `check_version` passes; a fresh `ResponseCache` refuses it); `::rewritten_file_is_an_error` (load, rewrite with the key's line moved, hit is `FileChanged` naming the file); `::unreadable_line_after_load_is_an_error` (load; delete the file, hit is `FileChanged`; then rewrite the file, load it with a fresh `ResponseCache`, cut it short before the line, hit is `FileChanged`); `::same_length_rewrite_is_returned` (load, replace the response with one of equal length at the same offset, the new response is returned, with a comment that this is Decision 08.4's accepted case); `::line_written_before_first_load_then_deleted_is_an_error` (missing file, `put`, delete, the written key and an unknown key are both `FileChanged`); `::unknown_key_after_loss_is_a_miss` (two cases, file deleted and file cut to 0 bytes after a successful load: unknown key is `Ok(None)`, known key is `FileChanged`); `::missing_file_is_not_remembered` (lookup on a missing file misses, write the file by hand, the same cache then hits); `::failed_load_is_retried` (file with a version 2 line: `NewerVersion`; rewrite without it: the same cache hits); `::own_line_after_unterminated_line_is_an_error` (file ending in a partial line without newline; load; `put` a key; its lookup is `FileChanged`, and a fresh `ResponseCache` misses it, Design 4). `check_version` not reading again is covered by `newer_line_after_load_is_not_seen`. `tests/ui.rs::deleted_between_tui_runs_is_a_miss` (live run, wait for it, delete the file, replay: the screen shows the offline "no cached response" error and not "changed during this run"). |
+| AC4 | `tests/cache_index.rs::last_line_wins_from_file` (three lines of one key, the last returned); `::put_overrides_loaded_line` (two cases: put then first lookup; first lookup then put); unit test `replay::tests::index_holds_one_entry_per_key`, at the path AC4 names, in `src/replay/mod.rs`'s test module (a file with one key written 5 times among others: one entry, at the last line's offset). |
+| AC5 | Existing `replay::tests::get_refuses_newer_version`, `replay::tests::check_version_refuses_newer_line` and the newer-line tests in `tests/per_node_hashing.rs`, unchanged; new `tests/cache_index.rs::first_newer_line_is_reported` (two version 2 lines at lines 2 and 4; key absent, key on line 1, key on line 5: each `NewerVersion { line: 2, found: 2 }`). |
+| AC6 | `tests/cache_index.rs::missing_file_is_a_miss`; `::unreadable_file_is_a_miss` (a directory at the path; `get` is `Ok(None)` and `check_version` is `Ok(())`); `::malformed_lines_are_skipped` (a truncated line and a non-JSON line between valid ones; both valid keys hit). Existing `replay::tests::malformed_lines_are_skipped` stays. |
+| AC7 | `tests/cache_index.rs::concurrent_puts_are_all_kept` (two cases, puts before and after the first load: 32 `put`s with distinct keys via `join_all` on clones; the file has 32 well-formed lines; each key hits on the cache and on a fresh `ResponseCache`); `::failed_put_is_not_returned` (load an existing file; rename it aside; create a directory at the path; `put` of a new key is `IoError`; remove the directory, rename the file back, assert bytes and length unchanged; the new key misses on the same cache). Existing `replay::tests::concurrent_puts_are_all_stored` stays. |
+| AC8 | `tests/ui.rs::replay_after_live_run_returns_its_responses` (live run with the gated executor, then replay in the same `App`: every node shows the live run's output); `tests/per_node_hashing.rs::tui::newer_line_between_tui_runs_is_refused` beside `newer_version_blocks_tui_live_run` (`tests/per_node_hashing.rs:716`): the cache file is written before the first run with the 3 lines of `ci/baseline.jsonl`, so the first run's `check_version` loads it successfully; this precondition is what makes the test fail without `new_run` (on a missing file the first run never loads, and the second run's load would refuse the line anyway). Then a first live run, then a version 2 line appended by hand (line 7: 3 baseline lines plus the first run's 3; `assert_names_newer_line` is given the number counted from the file at that moment), then (case 1) a second live run: the screen shows the run failed naming the file and the newer line, the executor's call count is unchanged, the file's bytes are the first run's plus the appended line; (case 2) a replay: the screen shows the same failure and the file is unchanged. Existing `ui::tests::replay_never_calls_the_live_executor` and `ui::tests::live_runs_ignore_recorded_responses` stay. |
+| AC9 | `/verify`'s replay diff; `git diff master...HEAD --exit-code -- ci/ Cargo.lock`; `git diff master...HEAD -- Cargo.toml` empty. |
+| AC10 | `python3 bench/cache_rss.py` on the branch's release binary and on `master`'s; medians in the Memory section, 10,000-line median ≤ 10-line median + 2,048 KiB. |
+
+Further unit tests, not tied to one AC: `replay::index::tests::index_key_decodes_hex_and_hashes_others` (a 64-character lowercase hex key decodes to its bytes; "key", an uppercase hex key and a 63-character key are hashed; distinct inputs give distinct `IndexKey`s); `replay::tests::file_changed_maps_to_validation_error` (the `From` arm, and the message contains the path); `replay::tests::dropped_put_is_still_indexed` (`#[tokio::test(flavor = "multi_thread")]`: load an existing file; poll a `put` of a new key once with `futures::poll!`, which starts its blocking task, then drop the future; within 5 s a lookup of that key on the same cache returns the response, and the file holds its line); `replay::tests::dropped_failed_put_is_not_indexed` (same, with a directory at the path after the load so the write fails: after the blocking task has had 1 s, the key misses and the file is unchanged; a one-sided check: a blocking task that has not run yet also gives a miss). Proptest: `replay::index::tests::load_matches_linear_scan`: for any sequence of up to 50 lines drawn from {valid line with one of 5 keys, malformed line}, every key's lookup through the index equals the response of the last valid line with that key in the sequence, or a miss, which is today's `get` rule.
+
+### Cache format and determinism
+
+The line format, `FORMAT_VERSION`, the key and what `put` writes are unchanged, so every existing file, `ci/baseline.jsonl` included, reads as before: the load applies `CacheEntry::from_json_line` to every line, the same function today's `get` uses, with the same outcomes (last valid line wins, malformed skipped, newer refused). AC9's replay diff checks it byte for byte. Within a run the index makes lookups depend only on the file as first read plus the run's own writes (Decision 08.1), never on timing; the `HashMap`'s iteration order is never observed, only point lookups. The one deliberate difference is AC5's line number for `get` on files with more than one newer line.
+
+### Binary size and build time
+
+No dependency is added (`sha2`, `tokio`, `serde_json` are already used), so build time is not expected to change. Per CLAUDE.md the size is not estimated: step 1 measures the stripped release binary on `master` and step 7 on the branch (item 05's method: `strip -o` a copy and `stat -c %s`; `[profile.release]` already has `strip = true`, `Cargo.toml:62`, so the copy is the same size, kept only to match item 05), and both numbers go in the Memory section with the commit.
+
+### Ordered steps
+
+Branch `feat/08-cache-in-memory-index` from `master`. Each step writes its failing tests first, ends with `cargo check`, and is one commit.
+
+1. **Baseline (AC1, AC2, AC10 before numbers).** Add `bench/cache_rss.py`. On `master`'s sources (the branch has only the script): `cargo bench` with AC1's command, filter `cache_lookup_`; `cargo build --release --locked`; `python3 bench/cache_rss.py` (master reference for the 10,000-line file); stripped release size. Record in Benchmarks and Memory. Commit `bench: add cache RSS script and record item 08 baseline`.
+2. **Error variant.** `ReplayError::FileChanged`, its `From` arm, `file_changed_maps_to_validation_error`. Commit `feat(replay): add FileChanged error`.
+3. **Index module.** `src/replay/index.rs` with `IndexKey`, `Pos`, `insert_latest`, `load`, and its unit and proptest tests. Until step 4a uses it, the module carries `#![cfg_attr(not(test), allow(dead_code))]`, removed in 4a, so every commit passes clippy with `-D warnings`. Commit `feat(replay): streaming index of cache line positions`.
+4a. **Lookups from the index.** `RunState`, manual `Debug`, `ensure_loaded`, `get` with the hit read, `check_version`, `new_run`; `first_newer` removed; `put` still appends as today and only sets `wrote` and inserts its entry with an offset read the same way (Design 6), so the index stays right. Tests first: the AC3, AC4, AC5, AC6 and AC7 tests of `tests/cache_index.rs` (`own_line_after_unterminated_line_is_an_error` included, since the newline check is part of the hit read), `index_holds_one_entry_per_key` and `dropped_failed_put_is_not_indexed`. All existing tests must still pass; any that depended on a cache seeing a file changed by hand after its first load within one run is listed in the hand-off with how it was adjusted (none is known: the two `replay::tests` that reuse a cache only meet failed or missing loads, as AC5 notes). Commit `feat(replay): load the cache once per run`.
+4b. **`put` and cancellation.** Moves the index update into the blocking task after the write (Design 6). Test first: `dropped_put_is_still_indexed`, the one test that fails before this step (in 4a the index is updated after the `.await`, so a dropped future loses it). The AC7 tests from 4a stay as regression guards. Commit `feat(replay): index each put inside its write`.
+5. **TUI runs start afresh (AC8).** Tests first: `replay_after_live_run_returns_its_responses`, `deleted_between_tui_runs_is_a_miss`, `newer_line_between_tui_runs_is_refused` (the last fails before this step: without `new_run` the TUI's shared cache would already be loaded). Then `App::start_run` uses `new_run`. Commit `feat(ui): read the cache afresh for each run`.
+6. **Benchmarks and docs.** `cache_lookup_10000_v1/first`, `cache_load_1000_v1`, the doc comments; README if needed (Design 10). Commit `bench: measure index hits and the one-time cache load`.
+7. **Measurements.** AC1 and AC2 benchmarks on the branch, back to back with `master` per AC1's command; `cargo build --release --locked`, AC10 via the script, stripped size; record all with commit and `rustc --version`. If any AC1 median exceeds 20 µs or AC2 or AC10 fail, stop here and report the numbers to the person (AC1, Decision 08.2) instead of changing the design. Commit `docs(specs): record item 08 measurements`.
+8. `/verify`; rust-reviewer on `git diff master...HEAD`; fix and re-run; tick the proven ACs with test names; `Ready to merge`.
+
+### Plan-stage answers to the open questions
+
+Proposals for the person to accept or change at plan approval:
+
+- **Open question 1:** Design 1–6: `Arc<RunState>` shared by clones; a `tokio::sync::Mutex` that serialises loads and a `std::sync::Mutex` over the index that is never held across an `.await`; the key stored as 32 raw bytes; the load streamed line by line in `spawn_blocking`; `put` records its offset from the append's resulting file position and updates the index inside its blocking task; `check_version` becomes the load; `ResponseCache::new_run` gives each TUI run a fresh state; a `put` before the first load goes into the index and is folded into the load by "larger offset wins"; `check_version` after a pre-load `put` and a lost file returns `FileChanged`.
+- **Open question 2:** no new AC. Updating the index in the same blocking task as the write makes "indexed exactly when written" hold by construction; `replay::tests::dropped_put_is_still_indexed` pins it by starting the write with one poll before dropping the future.
+- **Open question 3:** not adopted. The file is opened by path on each hit, so Decisions 08.4 and 08.6 and the AC3 deletion tests stand as approved. The measurement above shows the open fits: the whole synchronous hit, open included, took 3.2 µs.
+- **New, for the person: own line after an unterminated line.** If the file ends in a partial line (a crash) and the run then `put`s a key, a lookup of that key in the same run is `FileChanged` (Design 4), because a fresh process would skip that physical line. The alternative is a miss, which matches a fresh process exactly and lets `CachedExecutor` append the line again, but would also turn a real mid-line rewrite into a miss instead of an error, since the check cannot tell the two apart. No approved AC covers this; the plan picks the error.
+- **New, for the person: hits read on the async task.** To meet AC1, the hit's one-line read is synchronous `std::fs` I/O on the task that calls `get` (about 3 µs), not in `spawn_blocking` (about 58 µs on this machine). It briefly blocks one tokio worker per hit. The alternative that keeps all file I/O off the runtime is to accept about 60 µs per hit and amend AC1's 20 µs bound.
+
+### Benchmarks
+
+Filled in steps 1 and 7.
+
+| Benchmark | `master` median | Branch median |
+|---|---|---|
+| `cache_lookup_1000/last` | | |
+| `cache_lookup_1000/first` | | |
+| `cache_lookup_1000_v1/last` | | |
+| `cache_lookup_1000_v1/first` | | |
+| `cache_lookup_10000_v1/first` | n/a | |
+| `cache_load_1000_v1` | n/a (AC2 bound: 1.2 × `master`'s `cache_lookup_1000_v1/first`) | |
+
+### Memory
+
+Filled in steps 1 and 7.
+
+| Measurement | `master` | Branch |
+|---|---|---|
+| Median max RSS, 10-line file (KiB) | | |
+| Median max RSS, 10,000-line file (KiB) | | |
+| Difference (AC10 bound: 2,048 KiB) | | |
+| Stripped release binary (bytes) | | |
