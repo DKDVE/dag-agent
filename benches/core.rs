@@ -8,6 +8,7 @@
 //! Benchmark IDs (item 05 greps for them): `topological_sort`, `cache_key`,
 //! `replay_pipeline`, `cache_lookup_1000/last` and `cache_lookup_1000/first`.
 //! Item 01 adds `cache_lookup_1000_v1/last` and `cache_lookup_1000_v1/first`.
+//! Item 08 adds `cache_lookup_10000_v1/first` and `cache_load_1000_v1`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -24,8 +25,11 @@ use dag_agent::state::RunContext;
 
 const ROOT: &str = env!("CARGO_MANIFEST_DIR");
 
-/// Number of lines in the synthetic cache of the lookup benchmarks.
+/// Number of lines in the synthetic caches of the lookup benchmarks.
 const SYNTHETIC_LINES: usize = 1000;
+
+/// Number of lines in the large synthetic cache of `cache_lookup_10000_v1`.
+const LARGE_SYNTHETIC_LINES: usize = 10_000;
 
 fn main() -> anyhow::Result<()> {
     let root = Path::new(ROOT);
@@ -135,21 +139,61 @@ fn bench_replay_pipeline(
 
 /// Looks up the first and the last entry of a synthetic 1,000-line cache, in
 /// format version 0 (`cache_lookup_1000`) and in version 1, with key
-/// components and upstream hashes (`cache_lookup_1000_v1`).
+/// components and upstream hashes (`cache_lookup_1000_v1`), and the first entry
+/// of a 10,000-line version 1 cache (`cache_lookup_10000_v1`).
 ///
-/// `ResponseCache::get` scans from the end of the file, so the last line is its
-/// best case and the first line, which needs every line parsed, its worst.
-/// After a match, the earlier lines still have their format version checked.
+/// One `ResponseCache` serves every iteration, so after its first lookup reads
+/// the file into the index, these measure index hits: a hash-map lookup and one
+/// line read back from disk, whatever the line's position or the file's size
+/// (item 08). `cache_load_1000_v1` measures the one full read: a fresh cache
+/// answering its first lookup on the 1,000-line version 1 file.
 fn bench_cache_lookup(c: &mut Criterion, rt: &Runtime, dir: &Path) -> anyhow::Result<()> {
-    for (group, version) in [("cache_lookup_1000", 0), ("cache_lookup_1000_v1", 1)] {
-        let path = dir.join(format!("{group}.jsonl"));
-        let lines: String = (0..SYNTHETIC_LINES)
-            .map(|i| format!("{}\n", synthetic_line(i, version)))
+    let groups = [
+        (
+            "cache_lookup_1000",
+            0,
+            SYNTHETIC_LINES,
+            &["last", "first"][..],
+        ),
+        (
+            "cache_lookup_1000_v1",
+            1,
+            SYNTHETIC_LINES,
+            &["last", "first"][..],
+        ),
+        (
+            "cache_lookup_10000_v1",
+            1,
+            LARGE_SYNTHETIC_LINES,
+            &["first"][..],
+        ),
+    ];
+    for (group, version, count, cases) in groups {
+        let path = write_synthetic(dir, group, version, count)?;
+        let cases: Vec<(&str, usize)> = cases
+            .iter()
+            .map(|&name| (name, if name == "last" { count - 1 } else { 0 }))
             .collect();
-        fs::write(&path, lines).context("could not write the synthetic cache")?;
-        bench_lookup_group(c, rt, group, ResponseCache::new(path))?;
+        bench_lookup_group(c, rt, group, ResponseCache::new(path), &cases)?;
     }
+
+    let path = dir.join("cache_lookup_1000_v1.jsonl");
+    let key = synthetic_key(0);
+    c.bench_function("cache_load_1000_v1", |b| {
+        b.iter(|| rt.block_on(ResponseCache::new(black_box(path.clone())).get(black_box(&key))));
+    });
     Ok(())
+}
+
+/// Writes a synthetic cache of `count` lines in format `version` and returns
+/// its path.
+fn write_synthetic(dir: &Path, name: &str, version: u32, count: usize) -> anyhow::Result<PathBuf> {
+    let path = dir.join(format!("{name}.jsonl"));
+    let lines: String = (0..count)
+        .map(|i| format!("{}\n", synthetic_line(i, version)))
+        .collect();
+    fs::write(&path, lines).context("could not write the synthetic cache")?;
+    Ok(path)
 }
 
 /// Returns synthetic cache line `i` in format `version` (0 or 1).
@@ -175,15 +219,15 @@ fn synthetic_line(i: usize, version: u32) -> serde_json::Value {
     entry
 }
 
-/// Benchmarks lookups of the last and the first line of `cache`.
+/// Benchmarks lookups of the lines of `cache` named by `cases`.
 fn bench_lookup_group(
     c: &mut Criterion,
     rt: &Runtime,
     group: &str,
     cache: ResponseCache,
+    cases: &[(&str, usize)],
 ) -> anyhow::Result<()> {
-    let cases = [("last", SYNTHETIC_LINES - 1), ("first", 0)];
-    for (_, line) in cases {
+    for &(_, line) in cases {
         ensure!(
             rt.block_on(cache.get(&synthetic_key(line)))
                 .context("could not read the synthetic cache")?
@@ -192,7 +236,7 @@ fn bench_lookup_group(
         );
     }
     let mut group = c.benchmark_group(group);
-    for (name, line) in cases {
+    for &(name, line) in cases {
         let key = synthetic_key(line);
         group.bench_function(name, |b| {
             b.iter(|| rt.block_on(cache.get(black_box(&key))));

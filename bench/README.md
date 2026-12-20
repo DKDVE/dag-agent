@@ -13,10 +13,9 @@ published crate.
 
 All three read `pipeline.toml` and the JSONL cache, compute the same SHA-256
 cache keys and print byte-identical output for `--validate` and `--replay`.
-None of them contacts a provider: a cache miss is an error. One difference in how
-they work: dag-agent re-reads the cache file for every node, while both
-baselines read it once. With three small responses that costs little, but it
-favours the baselines, not dag-agent.
+None of them contacts a provider: a cache miss is an error. All three read the
+cache file once per run (dag-agent since item 08: an index of line positions,
+then one line read back per hit).
 
 Known differences in edge cases, none of which occur in `pipeline.toml` or
 `ci/baseline.jsonl`: a cache line with a lone surrogate escape such as
@@ -43,7 +42,16 @@ copy. No measured
 number ever fails it; `stability` always exits 0.
 
 For the micro-benchmarks of the Rust code alone (topological sort, cache key,
-full replay, cache lookups in a 1,000-line file), run `cargo bench`.
+full replay, cache lookups in 1,000- and 10,000-line files, and the one-time
+load of a 1,000-line file), run `cargo bench`.
+
+For the peak memory of a replay on a 10-line and a 10,000-line cache file with
+4 KB responses (item 08, AC10), run
+`cargo build --release --locked && python3 bench/cache_rss.py`. It writes both
+files in a temporary directory, checks every replay's output against
+`ci/expected.txt` and prints each median "Maximum resident set size" over
+`--runs` runs (default 5) and their difference. It needs GNU `time` at
+`/usr/bin/time`.
 
 ## Prerequisites
 
