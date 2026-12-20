@@ -41,7 +41,7 @@ Specific: `cargo install` builds one self-contained binary with no runtime to in
 
 ## Acceptance criteria
 
-- [ ] AC1 — `cargo publish --dry-run` exits 0, and the package version is `0.1.0`. (checked by: `cargo publish --dry-run`; `cargo metadata --format-version 1 --no-deps | jq -r '.packages[0].version'` prints `0.1.0`) — **Not yet ticked** (Decision 06.12): `cargo metadata … .version` prints `0.1.0`, and `cargo package --locked` (the verifying build `publish --dry-run` runs) exits 0 at `97c73dd`; waiting for the person's `cargo publish --dry-run` output.
+- [x] AC1 — `cargo publish --dry-run` exits 0, and the package version is `0.1.0`. (checked by: `cargo publish --dry-run`; `cargo metadata --format-version 1 --no-deps | jq -r '.packages[0].version'` prints `0.1.0`) — **Proven by:** the person's `cargo publish --dry-run` output (Decision 06.12, 2026-12-20): packaged 36 files, 157.6 KiB compressed, verified `dag-agent v0.1.0`, and ended with `Uploading dag-agent v0.1.0` and `warning: aborting upload due to dry run`, with no errors (its only other warnings are the expected "ignoring test/benchmark … not included" lines); `cargo metadata … .version` prints `0.1.0`.
 - [x] AC2 — `cargo package --list` contains no file under `ci/`, `docs/`, `.claude/`, `bench/`, `runs/` or `.github/`, and no `.txt` file at the top level (`sample_paper.txt`, `other_paper.txt`, `out1.txt`, `out2.txt`). (checked by: `cargo package --list | grep -E '^(ci|docs|\.claude|bench|runs|\.github)/|^[^/]+\.txt$'` prints nothing) — **Proven by:** `cargo package --list | grep -E …` prints nothing (36 files listed: `src/**/*.rs`, `Cargo.toml`, `Cargo.lock`, `README.md`, `LICENSE`, `pipeline.toml`, plus Cargo's generated files); CI's `release` job repeats the check. Commits `4d0a418`, `97c73dd`.
 - [x] AC3 — The packaged `.crate` file is at most 204,800 bytes. (checked by: `cargo package && stat -c %s target/package/dag-agent-0.1.0.crate` prints a number ≤ 204800) — **Proven by:** `cargo package --locked` then `stat -c %s target/package/dag-agent-0.1.0.crate` prints 161,419 (≤ 204,800) at `97c73dd`; CI's `release` job repeats the check.
 - [x] AC4 — `Cargo.toml` has non-empty `description`, `repository`, `readme`, `keywords` and `categories`. (checked by: `cargo metadata --format-version 1 --no-deps | jq` reading each field) — **Proven by:** `cargo metadata --format-version 1 --no-deps | jq` gives non-empty `description`, `repository`, `readme`, `keywords` (5) and `categories` (2). Commit `4d0a418`.
@@ -118,7 +118,7 @@ On a throwaway worktree of `master` (`23c6e61`, discarded afterwards), `planner`
 
 **Binary (`src/main.rs`, `src/planner/`, `src/ui/`)**
 - The directories stay where they are; `src/main.rs` declares `mod planner;` and `#[cfg(feature = "tui")] mod ui;` next to `mod diff;`, the same pattern `diff.rs` already uses. So `git log --follow` keeps their history and no file moves. `use dag_agent::planner::…` and `use dag_agent::ui::{self, UiOptions}` become `use crate::planner::…` and `use crate::ui::UiOptions` (the module itself is now in scope).
-- Inside both modules `crate::config`, `crate::engine`, `crate::nodes`, `crate::replay`, `crate::state` become `dag_agent::…`, in code and in intra-doc links. Nothing else changes in their logic.
+- Inside both modules `crate::config`, `crate::engine`, `crate::nodes`, `crate::replay`, `crate::state` become `dag_agent::…`, in code and in intra-doc links. Their logic is otherwise unchanged, except that the UI's retry channel carries a binary-internal `RetryNotice` instead of `RetryEvent` (Decision 06.13, found during the build).
 - `Planner::generate_dag`, `App::mode`, `App::runs`, `App::should_quit` get `#[cfg(test)]`, since only tests call them. `App::nodes` is deleted.
 - `--seed` (06.1): the `seed` field of `Cli` (`src/main.rs:87-89`) and the `eprintln!("seed: …")` line (`src/main.rs:208`) go. clap then rejects `--seed` as an unexpected argument with exit code 2.
 
@@ -146,7 +146,7 @@ On a throwaway worktree of `master` (`23c6e61`, discarded afterwards), `planner`
 ### Files touched
 
 - `src/lib.rs`, `src/config/mod.rs`, `src/nodes/mod.rs`, `src/nodes/llm.rs` (library)
-- `src/main.rs`, `src/planner/mod.rs`, `src/planner/error.rs`, `src/ui/mod.rs`, `src/ui/error.rs`, `src/ui/runner.rs`, `src/ui/widgets.rs` (binary; imports and `#[cfg(test)]` only, besides `main.rs`)
+- `src/main.rs`, `src/planner/mod.rs`, `src/planner/error.rs`, `src/ui/mod.rs`, `src/ui/error.rs`, `src/ui/runner.rs`, `src/ui/widgets.rs` (binary; imports and `#[cfg(test)]` only, besides `main.rs` and the `RetryNotice` change in `src/ui/mod.rs`, Decision 06.13)
 - New: `src/planner/planner_tests.rs`, `src/planner/refinement_tests.rs`, `src/ui/app_tests.rs`, `src/ui/hashing_tests.rs`
 - Deleted: `tests/planner.rs`, `tests/ui.rs`. Changed: `tests/cli.rs`, `tests/plan_refinement.rs`, `tests/per_node_hashing.rs`
 - `Cargo.toml`, `README.md`, `.github/workflows/dag-agent.yml` (package check, `push` trigger), this spec, `docs/specs/README.md`
@@ -182,7 +182,7 @@ No proptest invariant changes: topological sort is untouched. The moved tests ar
 
 ### Cache format and determinism
 
-Nothing in the cache format, the key or execution changes. `--seed` never reached the key or any node: the key is built from the node ID, input, model, preamble, `max_tokens` and the document (`ResponseCache::key`, `src/replay/mod.rs:217-247`; `key_for`, `:249-274`). The planner and the TUI keep their code; only their imports change, so `ResponseCache::key_for` still computes the TUI's keys and the planner's sessions replay from the same files (`tests/fixtures/plan_parse_error.jsonl` and the 28 binary tests that run by default in `tests/plan_refinement.rs` check this). `ci/baseline.jsonl` replays to `ci/expected.txt` in `/verify` and, from the installed packaged binary, in AC5. No new baseline is needed.
+Nothing in the cache format, the key or execution changes. `--seed` never reached the key or any node: the key is built from the node ID, input, model, preamble, `max_tokens` and the document (`ResponseCache::key`, `src/replay/mod.rs:217-247`; `key_for`, `:249-274`). The planner and the TUI keep their code apart from their imports and the UI's `RetryNotice` (Decision 06.13), which touches no key, so `ResponseCache::key_for` still computes the TUI's keys and the planner's sessions replay from the same files (`tests/fixtures/plan_parse_error.jsonl` and the 28 binary tests that run by default in `tests/plan_refinement.rs` check this). `ci/baseline.jsonl` replays to `ci/expected.txt` in `/verify` and, from the installed packaged binary, in AC5. No new baseline is needed.
 
 ### Binary size and build time
 
@@ -210,6 +210,12 @@ Recorded from the person's answers.
 - **06.10 Test helpers:** copying the ~95 lines of test helpers into the moved test files, instead of sharing them, is approved: test code must not enter the published API.
 - **06.11 README badge:** replace the hard-coded "Tests: 98 passing" badge with the CI workflow's status badge, since crates.io shows the README and a fixed count goes stale with every PR (step 8). The workflow also runs on `push: branches: [master]`, and the badge uses `?branch=master`, so it shows `master`'s status, not the latest PR's.
 - **06.12 AC1:** the permission rule blocking `cargo publish` stays. Claude runs `cargo package` during the build; the person runs `cargo publish --dry-run` at `Ready to merge` and pastes the output, and Claude ticks AC1 from it.
+
+### Decisions on the build (2026-12-20)
+
+Recorded from the person's answers.
+
+- **06.13 UI retry channel:** the UI's retry channel now carries `RetryNotice` (node ID and attempt, the only fields the UI reads), a type internal to the binary, instead of the library's `RetryEvent`. `RetryEvent` is `#[non_exhaustive]`, so the binary (and its moved unit tests) cannot build one with a struct literal; the rejected option, a public `RetryEvent::new`, would widen the API that AC7b fixes. `ChannelRetries::on_retry` maps each `RetryEvent` to a `RetryNotice`. What the TUI shows is unchanged. Commits `2574c7d`, `6c2521b`.
 
 ### Measurements
 
