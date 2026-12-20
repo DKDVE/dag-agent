@@ -322,7 +322,7 @@ tests/
 | ✅ | Interactive TUI |
 | ✅ | OpenAI-compatible endpoints |
 | 🔜 | WASM sandbox |
-| 🔜 | Iterative plan refinement |
+| ✅ | Iterative plan refinement |
 | 🔜 | Per-node input hashing |
 | ✅ | Multi-provider failover |
 | 🔜 | `cargo publish` |

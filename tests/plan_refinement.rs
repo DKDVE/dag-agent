@@ -1147,3 +1147,42 @@ async fn refine_session_with_named_providers_replays_without_keys() {
     );
     assert_eq!(mock.count(), 2);
 }
+
+#[tokio::test]
+async fn crlf_input_is_refined_with_crlf() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("p.toml"),
+        named_input().replace('\n', "\r\n"),
+    )
+    .unwrap();
+    // The mock answers with `\n` endings, as a model does.
+    let mock = MockServer::start(vec![Reply::ok(&named_answer())]).await;
+    let run = dag_agent(
+        dir.path(),
+        &["plan", "--refine", "p.toml", INSTRUCTION],
+        &[
+            ("DAG_AGENT_BASE_URL", &mock.url),
+            ("PRIMARY_KEY", "test"),
+            ("BACKUP_KEY", "test"),
+        ],
+    )
+    .await;
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let written = std::fs::read_to_string(dir.path().join("generated.toml")).unwrap();
+    assert!(
+        !written.replace("\r\n", "").contains('\n'),
+        "bare \\n in {written:?}"
+    );
+    assert!(
+        written.contains("# Primary endpoint.\r\n[providers.primary]\r\n"),
+        "{written:?}"
+    );
+    assert_eq!(
+        dag_agent::config::Dag::from_toml(dir.path().join("generated.toml"))
+            .unwrap()
+            .nodes
+            .len(),
+        3
+    );
+}

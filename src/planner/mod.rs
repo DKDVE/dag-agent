@@ -114,6 +114,9 @@ struct ProviderSections {
     /// Position of the file's first `[[nodes]]` header, if it has one.
     /// Provider tables before it are put back before the answer's tables.
     first_nodes: Option<usize>,
+    /// The file's line ending: `\r\n` if its first line ends in one,
+    /// otherwise `\n`. The refined pipeline is written with it.
+    line_ending: &'static str,
 }
 
 impl RefineInput {
@@ -155,11 +158,16 @@ impl RefineInput {
             .filter_map(|name| root.remove_entry(name))
             .collect();
         let stripped = doc.to_string();
+        let line_ending = line_ending(&text);
         Ok(Self {
             text,
             dag,
             stripped,
-            sections: ProviderSections { items, first_nodes },
+            sections: ProviderSections {
+                items,
+                first_nodes,
+                line_ending,
+            },
         })
     }
 
@@ -448,7 +456,7 @@ fn restore(answer: &str, input: &RefineInput, dag: &Dag) -> Result<String, PlanE
             table.set_position(position + shift);
             largest = largest.max(position + shift);
             if restored_first && Some(position) == first_answer_table && has_header(table) {
-                add_blank_line(table);
+                add_blank_line(table, sections.line_ending);
             }
         }
     });
@@ -470,10 +478,15 @@ fn restore(answer: &str, input: &RefineInput, dag: &Dag) -> Result<String, PlanE
     for (key, item) in &sections.items {
         // Owned copies: the input is borrowed by every attempt.
         let mut item = item.clone();
-        place_tables(&mut item, &new_positions, first_header);
+        place_tables(
+            &mut item,
+            &new_positions,
+            first_header,
+            sections.line_ending,
+        );
         root.insert_formatted(key, item);
     }
-    let text = format!("{}\n", doc.to_string().trim_end());
+    let text = with_line_ending(doc.to_string().trim_end(), sections.line_ending);
     let parsed =
         Dag::parse(&text, Path::new(GENERATED_PATH)).map_err(|error| PlanError::Restore {
             reason: feedback(&error),
@@ -530,7 +543,12 @@ fn each_table_mut(table: &mut Table, f: &mut dyn FnMut(&mut Table)) {
 /// Moves each restored table with a header in `item` to its new position,
 /// and gives it a blank line before its header if another table is printed
 /// before it and its comments have none.
-fn place_tables(item: &mut Item, new_positions: &HashMap<usize, usize>, first: Option<usize>) {
+fn place_tables(
+    item: &mut Item,
+    new_positions: &HashMap<usize, usize>,
+    first: Option<usize>,
+    line_ending: &str,
+) {
     let Item::Table(table) = item else {
         return;
     };
@@ -538,18 +556,19 @@ fn place_tables(item: &mut Item, new_positions: &HashMap<usize, usize>, first: O
         if let Some(&position) = table.position().and_then(|old| new_positions.get(&old)) {
             table.set_position(position);
             if first.is_some_and(|first| position > first) {
-                add_blank_line(table);
+                add_blank_line(table, line_ending);
             }
         }
     }
     for (_, child) in table.iter_mut() {
-        place_tables(child, new_positions, first);
+        place_tables(child, new_positions, first, line_ending);
     }
 }
 
 /// Puts a blank line before `table`'s header unless its prefix starts with
-/// one. A table without a prefix of its own already gets one when printed.
-fn add_blank_line(table: &mut Table) {
+/// one, using `line_ending`. A table without a prefix of its own already
+/// gets one when printed.
+fn add_blank_line(table: &mut Table, line_ending: &str) {
     let Some(prefix) = table.decor().prefix().and_then(RawString::as_str) else {
         return;
     };
@@ -557,9 +576,32 @@ fn add_blank_line(table: &mut Table) {
         .trim_start_matches([' ', '\t'])
         .starts_with(['\n', '\r'])
     {
-        let prefix = format!("\n{prefix}");
+        let prefix = format!("{line_ending}{prefix}");
         table.decor_mut().set_prefix(prefix);
     }
+}
+
+/// The line ending of `text`: `\r\n` if its first line ends in one,
+/// otherwise `\n`.
+fn line_ending(text: &str) -> &'static str {
+    match text.split_once('\n') {
+        Some((first, _)) if first.ends_with('\r') => "\r\n",
+        _ => "\n",
+    }
+}
+
+/// `text` with every line ending made `line_ending`, and one at the end.
+///
+/// The model's answer has `\n` endings whatever the input's are. A newline
+/// inside a multi-line string reads as `\n` either way, so this changes no
+/// value; `restore` checks that the result parses to the validated pipeline.
+fn with_line_ending(text: &str, line_ending: &str) -> String {
+    let mut out = String::with_capacity(text.len() + line_ending.len());
+    for line in text.lines() {
+        out.push_str(line);
+        out.push_str(line_ending);
+    }
+    out
 }
 
 /// A `toml_edit` error as the `toml` crate's, for [`ConfigError::Parse`].
@@ -960,6 +1002,54 @@ mod tests {
             restored.find("[providers.backup]") < restored.find("[[nodes]]"),
             "{restored}"
         );
+    }
+
+    /// Whether `text` has a `\n` that is not part of a `\r\n`.
+    fn has_bare_lf(text: &str) -> bool {
+        text.replace("\r\n", "").contains('\n')
+    }
+
+    #[test]
+    fn crlf_input_is_restored_with_crlf() {
+        let lf = format!(
+            "# Which provider serves nodes by default.\ndefault_provider = \"primary\"\n\n\
+             {NODES}\n# Primary endpoint.\n[providers.primary]\nbase_url = \"http://primary.example/v1\"\n\n\
+             [providers.backup]\nbase_url = \"http://backup.example/v1\"\n"
+        );
+        let crlf = lf.replace('\n', "\r\n");
+        let input = input(&crlf);
+        // The model answers with `\n` endings, a multi-line preamble and no
+        // blank lines of its own.
+        let answer = "[[nodes]]\nid = \"a\"\nmodel = \"openai:auto\"\npreamble = \"\"\"\nLine one.\nLine two.\"\"\"\n\
+            [[nodes]]\nid = \"b\"\nmodel = \"openai:auto\"\npreamble = \"q\"\ninputs = [\"a\"]\n";
+        let dag = validate_refinement(answer, &input).unwrap_or_else(|e| panic!("{e}"));
+        let restored = restore(answer, &input, &dag).unwrap_or_else(|e| panic!("{e}"));
+        assert!(!has_bare_lf(&restored), "{restored:?}");
+        assert!(
+            restored.ends_with("\r\n") && !restored.ends_with("\r\n\r\n"),
+            "{restored:?}"
+        );
+        assert!(
+            restored.contains("default_provider = \"primary\"\r\n\r\n[[nodes]]"),
+            "{restored:?}"
+        );
+        assert!(
+            restored.contains("\r\n\r\n# Primary endpoint.\r\n[providers.primary]\r\n"),
+            "{restored:?}"
+        );
+        // The preamble reads the same as in the answer.
+        assert_eq!(Planner::validate_any(&restored), dag);
+        assert_eq!(dag.nodes[0].agent.preamble, "Line one.\nLine two.");
+
+        // An input with `\n` endings keeps them, and the same answer comes
+        // back without a `\r`.
+        let input = super::tests::input(&lf);
+        let dag = validate_refinement(answer, &input).unwrap_or_else(|e| panic!("{e}"));
+        let restored = restore(answer, &input, &dag).unwrap_or_else(|e| panic!("{e}"));
+        assert!(!restored.contains('\r'), "{restored:?}");
+        assert_eq!(line_ending("a = 1\r\nb = 2\n"), "\r\n");
+        assert_eq!(line_ending("a = 1\nb = 2\r\n"), "\n");
+        assert_eq!(line_ending("a = 1"), "\n");
     }
 
     #[test]
