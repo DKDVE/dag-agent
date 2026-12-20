@@ -4,9 +4,11 @@ mod error;
 mod index;
 
 use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
+use std::sync::{Arc, MutexGuard};
 
 use async_trait::async_trait;
 use chrono::Utc;
@@ -19,6 +21,8 @@ use crate::nodes::format_inputs;
 use crate::state::RunContext;
 
 pub use error::{LineError, ReplayError};
+
+use index::{Index, IndexKey, LoadError, Pos};
 
 /// The newest cache line format this dag-agent reads and the one it writes.
 ///
@@ -136,24 +140,53 @@ fn probe_version(line: &[u8]) -> Option<u32> {
         .map(|probe| probe.version)
 }
 
-/// Returns the number (from 1) and version of the first of `lines` with a
-/// format version above [`FORMAT_VERSION`]. Lines that cannot be read are
-/// skipped. `lines` start at line `first_number`.
-fn first_newer(lines: &[&[u8]], first_number: usize) -> Option<(usize, u32)> {
-    lines.iter().enumerate().find_map(|(index, line)| {
-        probe_version(line)
-            .filter(|&version| version > FORMAT_VERSION)
-            .map(|version| (first_number + index, version))
-    })
-}
-
 /// A file-backed cache of LLM responses, stored as one JSON object per line.
 ///
 /// The file is only ever appended to, so it doubles as a log of the responses
 /// received. If a key occurs more than once, the last line wins.
-#[derive(Debug, Clone)]
+///
+/// The file is read once per run, at the first lookup, into an index of where
+/// each key's latest line sits; a hit reads back only that line. A run (this
+/// cache and its clones) sees the file as it was when first read, plus its own
+/// writes. [`new_run`](Self::new_run) starts a run that reads the file afresh.
+#[derive(Clone)]
 pub struct ResponseCache {
     path: PathBuf,
+    run: Arc<RunState>,
+}
+
+/// What one run knows of the cache file, shared by the clones of a cache.
+#[derive(Default)]
+struct RunState {
+    /// Serialises loads, so concurrent first lookups read the file once.
+    load: tokio::sync::Mutex<()>,
+    /// Locked only in synchronous code, never across an `.await`.
+    state: std::sync::Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    /// A load of an existing file succeeded.
+    loaded: bool,
+    /// A `put` of this run succeeded.
+    wrote: bool,
+    /// For each key, the position of its latest line.
+    index: Index,
+}
+
+impl fmt::Debug for ResponseCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut debug = f.debug_struct("ResponseCache");
+        debug.field("path", &self.path);
+        match self.run.state.try_lock() {
+            Ok(state) => debug
+                .field("loaded", &state.loaded)
+                .field("wrote", &state.wrote)
+                .field("entries", &state.index.len()),
+            Err(_) => debug.field("state", &format_args!("<locked>")),
+        };
+        debug.finish()
+    }
 }
 
 impl ResponseCache {
@@ -165,7 +198,20 @@ impl ResponseCache {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        Self { path }
+        Self {
+            path,
+            run: Arc::default(),
+        }
+    }
+
+    /// Returns a cache on the same path that has not read the file yet, for a
+    /// new run. Its clones share its state; `self` and its clones are
+    /// unaffected.
+    pub fn new_run(&self) -> Self {
+        Self {
+            path: self.path.clone(),
+            run: Arc::default(),
+        }
     }
 
     /// Returns the cache key for a node, its input, its agent settings and the
@@ -247,57 +293,139 @@ impl ResponseCache {
 
     /// Returns the latest response stored under `key`, or `None` on a miss.
     ///
-    /// An unreadable file counts as a miss. Malformed lines, such as one cut
-    /// short by a crash, are skipped.
+    /// The first call of a run reads the file into the index; later calls
+    /// answer from the index and read back only the matching line. A missing
+    /// or unreadable file is a miss while the run has neither loaded it nor
+    /// written to it; it is then read again at the next call. Malformed lines,
+    /// such as one cut short by a crash, are skipped. Lines another process
+    /// appends after the run read the file are not seen.
     ///
     /// # Errors
     ///
-    /// Returns [`ReplayError::NewerVersion`] if any line of the file, before or
-    /// after the match, has a format version above [`FORMAT_VERSION`]: skipping
-    /// it would turn its response into a confusing miss.
+    /// - [`ReplayError::NewerVersion`] if any line of the file, when it is
+    ///   read, has a format version above [`FORMAT_VERSION`]: skipping it
+    ///   would turn its response into a confusing miss. The first such line
+    ///   is reported.
+    /// - [`ReplayError::FileChanged`] if the line the run recorded for `key`
+    ///   is gone or holds another key, or the file this run wrote to before
+    ///   reading it is gone.
     pub async fn get(&self, key: &str) -> Result<Option<String>, ReplayError> {
-        let Ok(contents) = tokio::fs::read(&self.path).await else {
-            return Ok(None);
-        };
-        let lines: Vec<&[u8]> = contents.split(|&byte| byte == b'\n').collect();
-        for (index, line) in lines.iter().enumerate().rev() {
-            match CacheEntry::from_json_line(line) {
-                Ok(entry) if entry.key == key => {
-                    // The lines after this one were read in full above; the
-                    // earlier ones only need their version checked.
-                    if let Some((number, found)) = first_newer(&lines[..index], 1) {
-                        return Err(self.newer_version(number, found));
-                    }
-                    return Ok(Some(entry.response));
-                }
-                Ok(_) | Err(LineError::Malformed(_)) => {}
-                Err(LineError::Newer { found }) => {
-                    return Err(self.newer_version(index + 1, found));
-                }
-            }
+        self.ensure_loaded().await?;
+        let pos = self.state()?.index.get(&IndexKey::of(key)).copied();
+        match pos {
+            Some(pos) => self.read_line(key, pos).map(Some),
+            None => Ok(None),
         }
-        Ok(None)
     }
 
     /// Checks that every line of the file can be read by this dag-agent, so a
     /// run can refuse to start before it appends to a file written by a newer
     /// one.
     ///
-    /// A missing or unreadable file passes, as [`get`](Self::get) treats it as
-    /// a miss. Malformed lines are skipped.
+    /// This is the run's one read of the file: it reads the file at most once
+    /// per run, and lookups after it use what it read. A missing or
+    /// unreadable file passes, as [`get`](Self::get) treats it as a miss.
+    /// Malformed lines are skipped.
     ///
     /// # Errors
     ///
     /// Returns [`ReplayError::NewerVersion`] for the first line with a format
-    /// version above [`FORMAT_VERSION`].
+    /// version above [`FORMAT_VERSION`], and [`ReplayError::FileChanged`] if
+    /// the run wrote to the file before reading it and the file is gone.
     pub async fn check_version(&self) -> Result<(), ReplayError> {
-        let Ok(contents) = tokio::fs::read(&self.path).await else {
+        self.ensure_loaded().await
+    }
+
+    /// Reads the file into the index, once per run (item 08, Design 4).
+    async fn ensure_loaded(&self) -> Result<(), ReplayError> {
+        if self.state()?.loaded {
             return Ok(());
+        }
+        let _load = self.run.load.lock().await;
+        let wrote_before = {
+            let state = self.state()?;
+            if state.loaded {
+                return Ok(());
+            }
+            state.wrote
         };
-        let lines: Vec<&[u8]> = contents.split(|&byte| byte == b'\n').collect();
-        match first_newer(&lines, 1) {
-            Some((number, found)) => Err(self.newer_version(number, found)),
-            None => Ok(()),
+        let path = self.path.clone();
+        let loaded = tokio::task::spawn_blocking(move || index::load(&path))
+            .await
+            .map_err(std::io::Error::from)?;
+        match loaded {
+            Ok(mut loaded) => {
+                let mut state = self.state()?;
+                // Lines this run's `put`s wrote before the load; the later
+                // line of a key wins.
+                for (key, pos) in state.index.drain() {
+                    index::insert_latest(&mut loaded, key, pos);
+                }
+                state.index = loaded;
+                state.loaded = true;
+                Ok(())
+            }
+            // The run knows a line it can no longer read (Decision 08.6).
+            Err(LoadError::Io(error)) if wrote_before => {
+                Err(self.file_changed(format!("it can no longer be opened: {error}")))
+            }
+            Err(LoadError::Io(_)) => Ok(()),
+            Err(LoadError::Newer { line, found }) => Err(self.newer_version(line, found)),
+        }
+    }
+
+    /// Reads back the line at `pos` and returns its response if it still
+    /// holds `key`.
+    ///
+    /// The read is synchronous, on the calling task: one open, seek and read
+    /// of one line takes a few microseconds, while a hop to the blocking pool
+    /// costs about 58 µs (item 08, "Measurement that settles AC1's stop
+    /// rule"; Decision P1). Opening by path makes a deleted file an error.
+    fn read_line(&self, key: &str, pos: Pos) -> Result<String, ReplayError> {
+        let offset = pos.offset;
+        let mut file = File::open(&self.path)
+            .map_err(|error| self.file_changed(format!("it can no longer be opened: {error}")))?;
+        // Read the byte before the line too, which must end the line before.
+        let (start, extra) = match offset.checked_sub(1) {
+            Some(start) => (start, 1),
+            None => (0, 0),
+        };
+        let unreadable = |error: std::io::Error| {
+            self.file_changed(format!(
+                "the line at byte {offset} can no longer be read: {error}"
+            ))
+        };
+        let len = usize::try_from(pos.len + extra)
+            .map_err(|error| unreadable(std::io::Error::other(error)))?;
+        let mut buffer = vec![0; len];
+        file.seek(SeekFrom::Start(start))
+            .and_then(|_| file.read_exact(&mut buffer))
+            .map_err(unreadable)?;
+        let line = match (extra, buffer.split_first()) {
+            (0, _) => &buffer[..],
+            (_, Some((b'\n', rest))) => rest,
+            _ => {
+                return Err(
+                    self.file_changed(format!("the line at byte {offset} no longer starts a line"))
+                )
+            }
+        };
+        match CacheEntry::from_json_line(line) {
+            Ok(entry) if entry.key == key => Ok(entry.response),
+            _ => Err(self.file_changed(format!(
+                "the line at byte {offset} no longer holds the expected key"
+            ))),
+        }
+    }
+
+    fn state(&self) -> Result<MutexGuard<'_, State>, ReplayError> {
+        lock_state(&self.run)
+    }
+
+    fn file_changed(&self, detail: String) -> ReplayError {
+        ReplayError::FileChanged {
+            path: self.path.clone(),
+            detail,
         }
     }
 
@@ -333,6 +461,7 @@ impl ResponseCache {
             components,
             upstream,
         } = key;
+        let index_key = IndexKey::of(&key);
         let mut line = serde_json::to_vec(&CacheEntry {
             version: FORMAT_VERSION,
             key,
@@ -344,12 +473,15 @@ impl ResponseCache {
             served_by: response.served_by.clone(),
         })?;
         line.push(b'\n');
+        // Length of the line without its newline, and without the newline
+        // that may be put before it.
+        let len = line.len() as u64 - 1;
 
         let path = self.path.clone();
         // Nodes of a layer store their responses concurrently. Appending each
         // line with a single write keeps them from interleaving, and a blocking
         // task finishes the write even if the node is cancelled by its timeout.
-        tokio::task::spawn_blocking(move || {
+        let written = tokio::task::spawn_blocking(move || {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
@@ -361,12 +493,33 @@ impl ResponseCache {
             if ends_mid_line(&mut file)? {
                 line.insert(0, b'\n');
             }
-            file.write_all(&line)
+            file.write_all(&line)?;
+            // With `O_APPEND` the kernel leaves the file offset at the end of
+            // this write, whatever other appenders do.
+            let end = (&file).stream_position()?;
+            Ok::<_, std::io::Error>(end - len - 1)
         })
         .await
         .map_err(std::io::Error::from)??;
+        let mut state = self.state()?;
+        index::insert_latest(
+            &mut state.index,
+            index_key,
+            Pos {
+                offset: written,
+                len,
+            },
+        );
+        state.wrote = true;
         Ok(())
     }
+}
+
+/// Locks the state of a run; a poisoned lock is reported as an I/O error.
+fn lock_state(run: &RunState) -> Result<MutexGuard<'_, State>, ReplayError> {
+    run.state
+        .lock()
+        .map_err(|_| ReplayError::IoError(std::io::Error::other("cache index lock poisoned")))
 }
 
 /// Returns whether `file` is non-empty and its last byte is not a newline,
@@ -831,6 +984,71 @@ mod tests {
         for text in ["/tmp/some/cache.jsonl", "byte 7", "changed during this run"] {
             assert!(message.contains(text), "`{text}` not in: {message}");
         }
+    }
+
+    #[tokio::test]
+    async fn index_holds_one_entry_per_key() -> Result<(), ReplayError> {
+        let (_dir, cache) = temp_cache()?;
+        let line = |key: &str, response: &str| {
+            format!(
+                r#"{{"version":1,"key":"{key}","node_id":"n","response":"{response}","ts":"t"}}"#
+            )
+        };
+        let lines = [
+            line("k", "1"),
+            line("a", "A"),
+            line("k", "2"),
+            line("k", "3"),
+            line("b", "B"),
+            line("k", "4"),
+            line("k", "5"),
+            line("c", "C"),
+        ];
+        std::fs::write(&cache.path, lines.join("\n") + "\n")?;
+        assert_eq!(cache.get("k").await?.as_deref(), Some("5"));
+        let last_offset: usize = lines[..6].iter().map(|line| line.len() + 1).sum();
+        let state = cache.state()?;
+        assert_eq!(state.index.len(), 4);
+        assert_eq!(
+            state.index.get(&IndexKey::of("k")),
+            Some(&Pos {
+                offset: last_offset as u64,
+                len: lines[6].len() as u64,
+            })
+        );
+        Ok(())
+    }
+
+    /// Loads an existing file into a multi-thread cache for the dropped-put
+    /// tests, and returns the file's bytes.
+    async fn loaded_cache() -> Result<(tempfile::TempDir, ResponseCache, Vec<u8>), ReplayError> {
+        let (dir, cache) = temp_cache()?;
+        cache.put(test_key("seed"), &NodeResponse::new("S")).await?;
+        let fresh = cache.new_run();
+        assert_eq!(fresh.get("seed").await?.as_deref(), Some("S"));
+        let bytes = std::fs::read(&fresh.path)?;
+        Ok((dir, fresh, bytes))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dropped_failed_put_is_not_indexed() -> Result<(), ReplayError> {
+        let (dir, cache, before) = loaded_cache().await?;
+        let aside = dir.path().join("aside.jsonl");
+        std::fs::rename(&cache.path, &aside)?;
+        std::fs::create_dir(&cache.path)?;
+        let response = NodeResponse::new("N");
+        {
+            let mut put = Box::pin(cache.put(test_key("new"), &response));
+            // The first poll starts the blocking write, which then fails.
+            let _ = futures::poll!(put.as_mut());
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        std::fs::remove_dir(&cache.path)?;
+        std::fs::rename(&aside, &cache.path)?;
+        // One-sided: a blocking task that has not run yet also gives a miss.
+        assert_eq!(cache.get("new").await?, None);
+        assert_eq!(std::fs::read(&cache.path)?, before);
+        Ok(())
     }
 
     #[tokio::test]

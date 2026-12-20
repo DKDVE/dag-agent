@@ -1,9 +1,6 @@
 //! The in-memory index of a cache file: for each key, where its latest line
 //! sits in the file (item 08, Decision 08.2).
 
-// Used by `ResponseCache` from the next step on.
-#![allow(dead_code)]
-
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
