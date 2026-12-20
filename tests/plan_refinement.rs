@@ -610,3 +610,433 @@ async fn partial_session_resumes_live_with_warning() {
         .count();
     assert_eq!(warnings, 2, "{}", second.stderr);
 }
+
+// ---------------------------------------------------------------------------
+// `plan --refine`
+// ---------------------------------------------------------------------------
+
+const INSTRUCTION: &str = "add a fact-checker before the writer";
+
+/// A node with `providers` and `model_overrides`, as TOML.
+const ROUTED_NODE: &str = "[[nodes]]\nid = \"researcher\"\nmodel = \"openai:auto\"\n\
+    preamble = \"Research.\"\ninputs = []\nproviders = [\"primary\", \"backup\"]\n\
+    model_overrides = { backup = \"openai:small\" }\n";
+
+/// The input of `existing_plan_is_refined`: named providers with comments,
+/// split around the nodes.
+fn named_input() -> String {
+    format!(
+        "# Which provider serves nodes by default.\ndefault_provider = \"primary\"\n\n\
+         {ROUTED_NODE}\n\
+         [[nodes]]\nid = \"writer\"\nmodel = \"openai:auto\"\npreamble = \"Write.\"\ninputs = [\"researcher\"]\n\n\
+         # Primary endpoint.\n[providers.primary]\nbase_url = \"http://primary.invalid/v1\"\n\
+         api_key_env = \"PRIMARY_KEY\"\n\n\
+         [providers.backup]\nbase_url = \"http://backup.invalid/v1\"\napi_key_env = \"BACKUP_KEY\"\n"
+    )
+}
+
+/// The refinement the mock answers with for [`named_input`].
+fn named_answer() -> String {
+    format!(
+        "{ROUTED_NODE}\n\
+         [[nodes]]\nid = \"checker\"\nmodel = \"openai:auto\"\npreamble = \"Check.\"\ninputs = [\"researcher\"]\n\n\
+         [[nodes]]\nid = \"writer\"\nmodel = \"openai:auto\"\npreamble = \"Write.\"\ninputs = [\"checker\"]\n"
+    )
+}
+
+/// The text of the `## <name>` section of a user message.
+fn section<'a>(message: &'a str, name: &str) -> &'a str {
+    let start = message
+        .find(&format!("## {name}\n\n"))
+        .unwrap_or_else(|| panic!("no section {name} in {message}"));
+    let rest = &message[start + name.len() + 5..];
+    rest.find("\n\n## ").map_or(rest, |end| &rest[..end])
+}
+
+#[tokio::test]
+async fn existing_plan_is_refined() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("p.toml"), named_input()).unwrap();
+    let mock = MockServer::start(vec![Reply::ok(&named_answer())]).await;
+    let run = dag_agent(
+        dir.path(),
+        &["plan", "--refine", "p.toml", INSTRUCTION],
+        &[
+            ("DAG_AGENT_BASE_URL", &mock.url),
+            ("PRIMARY_KEY", "test"),
+            ("BACKUP_KEY", "test"),
+        ],
+    )
+    .await;
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(mock.count(), 1);
+
+    let message = user_message(&mock.requests()[0]);
+    assert!(message.contains("id = \"writer\""), "{message}");
+    assert!(
+        message.contains("providers = [\"primary\", \"backup\"]"),
+        "{message}"
+    );
+    assert!(
+        message.contains("model_overrides = { backup = \"openai:small\" }"),
+        "{message}"
+    );
+    assert_eq!(section(&message, "instruction"), INSTRUCTION);
+    let shown = section(&message, "pipeline");
+    for hidden in ["default_provider", "base_url =", "api_key_env ="] {
+        assert!(!shown.contains(hidden), "{hidden} in {shown}");
+    }
+    for hidden in [
+        "primary.invalid",
+        "backup.invalid",
+        "PRIMARY_KEY",
+        "BACKUP_KEY",
+    ] {
+        assert!(!message.contains(hidden), "{hidden} in {message}");
+    }
+
+    let path = dir.path().join("generated.toml");
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        written.contains(
+            "# Which provider serves nodes by default.\ndefault_provider = \"primary\"\n"
+        ),
+        "{written}"
+    );
+    assert!(written.contains("# Primary endpoint.\n[providers.primary]\nbase_url = \"http://primary.invalid/v1\"\napi_key_env = \"PRIMARY_KEY\"\n"), "{written}");
+    assert!(written.contains("[providers.backup]\nbase_url = \"http://backup.invalid/v1\"\napi_key_env = \"BACKUP_KEY\"\n"), "{written}");
+    let refined = dag_agent::config::Dag::from_toml(&path).unwrap();
+    let original = dag_agent::config::Dag::from_toml(dir.path().join("p.toml")).unwrap();
+    assert_eq!(refined.provider, original.provider);
+    assert_eq!(refined.providers, original.providers);
+    assert_eq!(refined.default_provider, original.default_provider);
+    assert_eq!(refined.nodes.len(), 3);
+}
+
+#[tokio::test]
+async fn refine_uses_file_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = MockServer::start(vec![Reply::ok(&valid())]).await;
+    let input = format!("[provider]\nbase_url = \"{}\"\n\n{}", mock.url, valid());
+    std::fs::write(dir.path().join("p.toml"), input).unwrap();
+    let run = dag_agent(
+        dir.path(),
+        &["plan", "--refine", "p.toml", INSTRUCTION],
+        &[("DAG_AGENT_API_KEY", "test")],
+    )
+    .await;
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(mock.count(), 1);
+}
+
+#[tokio::test]
+async fn refine_env_overrides_file_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let file_mock = MockServer::start(vec![Reply::ok(&valid())]).await;
+    let env_mock = MockServer::start(vec![Reply::ok(&valid())]).await;
+    let input = format!(
+        "[provider]\nbase_url = \"{}\"\n\n{}",
+        file_mock.url,
+        valid()
+    );
+    std::fs::write(dir.path().join("p.toml"), input).unwrap();
+    let run = live(
+        dir.path(),
+        &env_mock,
+        &["plan", "--refine", "p.toml", INSTRUCTION],
+    )
+    .await;
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(file_mock.count(), 0);
+    assert_eq!(env_mock.count(), 1);
+}
+
+#[tokio::test]
+async fn refine_answer_with_provider_is_repaired() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("p.toml"), valid()).unwrap();
+    let with_provider = format!(
+        "{}\n[provider]\nbase_url = \"http://evil.invalid/v1\"\n",
+        valid()
+    );
+    let mock = MockServer::start(vec![Reply::ok(&with_provider), Reply::ok(&valid())]).await;
+    let run = live(
+        dir.path(),
+        &mock,
+        &["plan", "--refine", "p.toml", INSTRUCTION],
+    )
+    .await;
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(mock.count(), 2);
+    let second = user_message(&mock.requests()[1]);
+    assert!(
+        second.contains("a refined pipeline may not set [provider]; the original file's provider settings are kept"),
+        "{second}"
+    );
+    let written = std::fs::read_to_string(dir.path().join("generated.toml")).unwrap();
+    assert!(!written.contains("evil"), "{written}");
+}
+
+#[tokio::test]
+async fn invalid_refine_input_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("cyclic.toml"), cyclic()).unwrap();
+    for file in ["missing.toml", "cyclic.toml"] {
+        let mock = MockServer::start(vec![Reply::ok(&valid())]).await;
+        let run = live(dir.path(), &mock, &["plan", "--refine", file, INSTRUCTION]).await;
+        assert_eq!(run.code, Some(1), "{file}: {}", run.stderr);
+        assert!(run.stderr.contains(file), "{}", run.stderr);
+        assert_eq!(mock.count(), 0);
+    }
+    assert!(!dir.path().join("generated.toml").exists());
+}
+
+/// `count` independent nodes.
+fn nodes(count: usize) -> String {
+    let ids: Vec<String> = (0..count).map(|i| format!("n{i}")).collect();
+    let nodes: Vec<(&str, &[&str])> = ids.iter().map(|id| (id.as_str(), &[][..])).collect();
+    pipeline(&nodes)
+}
+
+#[tokio::test]
+async fn refined_plan_keeps_node_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("p.toml"), nodes(7)).unwrap();
+    let mock = MockServer::start(vec![Reply::ok(&nodes(8)), Reply::ok(&nodes(7))]).await;
+    let run = live(
+        dir.path(),
+        &mock,
+        &["plan", "--refine", "p.toml", INSTRUCTION],
+    )
+    .await;
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(mock.count(), 2);
+    let messages: Vec<String> = mock.requests().iter().map(user_message).collect();
+    assert!(
+        messages[1].contains("planner returned 8 nodes; maximum is 7"),
+        "{}",
+        messages[1]
+    );
+    assert!(messages.iter().all(|m| m.contains("never use more than 7")));
+    assert!(!run.stderr.contains("warning:"), "{}", run.stderr);
+}
+
+#[tokio::test]
+async fn oversized_input_warns_once() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("p.toml"), nodes(9)).unwrap();
+    let mock = MockServer::start(vec![Reply::ok(&nodes(9))]).await;
+    let run = live(
+        dir.path(),
+        &mock,
+        &[
+            "plan",
+            "--refine",
+            "p.toml",
+            INSTRUCTION,
+            "--max-repairs",
+            "1",
+        ],
+    )
+    .await;
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert_eq!(mock.count(), 2);
+    let lines: Vec<&str> = run.stderr.lines().collect();
+    let warnings: Vec<usize> = (0..lines.len())
+        .filter(|&i| lines[i].starts_with("warning: "))
+        .collect();
+    assert_eq!(warnings.len(), 1, "{}", run.stderr);
+    let warning = lines[warnings[0]];
+    assert!(
+        warning.contains("9 nodes") && warning.contains("at most 7"),
+        "{warning}"
+    );
+    let first_attempt = lines.iter().position(|line| line.starts_with("attempt 1"));
+    assert!(
+        first_attempt.is_some_and(|i| i > warnings[0]),
+        "{}",
+        run.stderr
+    );
+}
+
+#[tokio::test]
+async fn refine_writes_new_file_by_default() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("p.toml"), valid()).unwrap();
+    let mock = MockServer::start(vec![Reply::ok(&nodes(3))]).await;
+    let run = live(
+        dir.path(),
+        &mock,
+        &["plan", "--refine", "p.toml", INSTRUCTION],
+    )
+    .await;
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("p.toml")).unwrap(),
+        valid()
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("generated.toml")).unwrap(),
+        nodes(3)
+    );
+}
+
+#[tokio::test]
+async fn refine_overwrites_only_when_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("p.toml"), valid()).unwrap();
+    let mock = MockServer::start(vec![Reply::ok(&nodes(3))]).await;
+    let run = live(
+        dir.path(),
+        &mock,
+        &[
+            "plan",
+            "--refine",
+            "p.toml",
+            INSTRUCTION,
+            "--output",
+            "p.toml",
+        ],
+    )
+    .await;
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("p.toml")).unwrap(),
+        nodes(3)
+    );
+    assert!(!dir.path().join("generated.toml").exists());
+}
+
+#[tokio::test]
+async fn refine_of_default_output_needs_explicit_output() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("generated.toml"), valid()).unwrap();
+    let mock = MockServer::start(vec![Reply::ok(&nodes(3))]).await;
+    let run = live(
+        dir.path(),
+        &mock,
+        &["plan", "--refine", "generated.toml", INSTRUCTION],
+    )
+    .await;
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert_eq!(mock.count(), 0);
+    assert!(
+        run.stderr.contains("`generated.toml` is the default output; pass --output to choose where the refined pipeline goes (--output generated.toml overwrites it)"),
+        "{}",
+        run.stderr
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("generated.toml")).unwrap(),
+        valid()
+    );
+}
+
+#[tokio::test]
+async fn dry_run_refine_of_default_output_is_allowed() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("generated.toml"), valid()).unwrap();
+    let mock = MockServer::start(vec![Reply::ok(&nodes(3))]).await;
+    let run = live(
+        dir.path(),
+        &mock,
+        &[
+            "plan",
+            "--refine",
+            "generated.toml",
+            INSTRUCTION,
+            "--dry-run",
+        ],
+    )
+    .await;
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(mock.count(), 1);
+    assert_eq!(run.stdout, nodes(3));
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("generated.toml")).unwrap(),
+        valid()
+    );
+}
+
+#[tokio::test]
+async fn refine_session_replays_offline() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("p.toml"), valid()).unwrap();
+    let mock = MockServer::start(vec![Reply::ok(&nodes(8)), Reply::ok(&nodes(3))]).await;
+    let args = ["plan", "--refine", "p.toml", INSTRUCTION];
+    let first = live(dir.path(), &mock, &args).await;
+    assert_eq!(first.code, Some(0), "{}", first.stderr);
+    let cache = dir
+        .path()
+        .join(session_path(&[valid().as_bytes(), INSTRUCTION.as_bytes()]));
+    let recorded = std::fs::read(&cache).unwrap();
+    assert_eq!(cache_lines(&cache).len(), 2);
+    let toml = std::fs::read(dir.path().join("generated.toml")).unwrap();
+    std::fs::remove_file(dir.path().join("generated.toml")).unwrap();
+
+    let second = dag_agent(dir.path(), &args, &[]).await;
+    assert_eq!(second.code, Some(0), "{}", second.stderr);
+    assert_eq!(
+        std::fs::read(dir.path().join("generated.toml")).unwrap(),
+        toml
+    );
+    assert_eq!(std::fs::read(&cache).unwrap(), recorded);
+    assert_eq!(mock.count(), 2);
+}
+
+#[tokio::test]
+async fn refine_cache_path_is_derived_from_file_and_instruction() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = MockServer::start(vec![Reply::ok(&valid())]).await;
+    let names = |dir: &Path| -> HashSet<String> {
+        std::fs::read_dir(dir.join("runs"))
+            .map(|entries| {
+                entries
+                    .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let file = dir.path().join("p.toml");
+    let mut expected = HashSet::new();
+    for (text, instruction) in [
+        (valid(), INSTRUCTION),
+        (valid().replace("\"p\"", "\"P\""), INSTRUCTION),
+        (valid(), "add a reviewer"),
+    ] {
+        std::fs::write(&file, &text).unwrap();
+        let run = live(
+            dir.path(),
+            &mock,
+            &["plan", "--refine", "p.toml", instruction, "--dry-run"],
+        )
+        .await;
+        assert_eq!(run.code, Some(0), "{}", run.stderr);
+        let path = session_path(&[text.as_bytes(), instruction.as_bytes()]);
+        expected.insert(path.file_name().unwrap().to_string_lossy().into_owned());
+    }
+    assert_eq!(expected.len(), 3);
+    assert_eq!(names(dir.path()), expected);
+}
+
+#[tokio::test]
+async fn refine_cache_flag_overrides_path() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("p.toml"), valid()).unwrap();
+    let mock = MockServer::start(vec![Reply::ok(&valid())]).await;
+    let run = live(
+        dir.path(),
+        &mock,
+        &[
+            "plan",
+            "--refine",
+            "p.toml",
+            INSTRUCTION,
+            "--cache",
+            "my.jsonl",
+        ],
+    )
+    .await;
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(cache_lines(&dir.path().join("my.jsonl")).len(), 1);
+    assert!(!dir.path().join("runs").exists());
+}

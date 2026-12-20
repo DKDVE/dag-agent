@@ -21,7 +21,8 @@ use dag_agent::nodes::{
     API_KEY_VAR, LEGACY_API_KEY_VAR,
 };
 use dag_agent::planner::{
-    InvalidAttempt, PlanError, PlanRequest, Planner, DEFAULT_MAX_REPAIRS, MAX_REPAIRS,
+    InvalidAttempt, PlanError, PlanRequest, Planner, RefineInput, DEFAULT_MAX_REPAIRS, MAX_NODES,
+    MAX_REPAIRS,
 };
 use dag_agent::replay::{CachedExecutor, ResponseCache};
 use dag_agent::state::RunContext;
@@ -91,8 +92,13 @@ enum Command {
 /// Arguments of `dag-agent plan`.
 #[derive(Debug, Args)]
 struct PlanArgs {
-    /// What the pipeline should achieve
+    /// What the pipeline should achieve; with `--refine`, how to change it
     goal: String,
+
+    /// Change this pipeline file as the goal says, instead of starting over;
+    /// the file itself is only overwritten if --output names it
+    #[arg(long, value_name = "FILE")]
+    refine: Option<PathBuf>,
 
     /// Where to save the generated TOML (default: generated.toml); an
     /// existing file is overwritten
@@ -113,7 +119,8 @@ struct PlanArgs {
     max_repairs: u8,
 
     /// Path to the session's cache file (default: runs/plan_<hash of the
-    /// goal>.jsonl); running the same command again replays it
+    /// goal, or of the --refine file and the instruction>.jsonl); running
+    /// the same command again replays it
     #[arg(long)]
     cache: Option<PathBuf>,
 }
@@ -229,14 +236,31 @@ fn read_document(path: &Path) -> anyhow::Result<String> {
 async fn plan(args: PlanArgs) -> anyhow::Result<()> {
     let PlanArgs {
         goal,
+        refine,
         output,
         dry_run,
         max_repairs,
         cache,
     } = args;
-    let cache_path = cache.unwrap_or_else(|| plan_cache_path(&[goal.as_bytes()]));
-    // A goal has no pipeline file, so only `DAG_AGENT_BASE_URL` can move it.
-    let providers = ProviderSet::from(Provider::from_env(None));
+    let input = match &refine {
+        Some(path) => Some(load_refine_input(path, output.is_some() || dry_run)?),
+        None => None,
+    };
+    let cache_path = cache.unwrap_or_else(|| match &input {
+        Some(input) => plan_cache_path(&[input.text().as_bytes(), goal.as_bytes()]),
+        None => plan_cache_path(&[goal.as_bytes()]),
+    });
+    let providers = match &input {
+        // Where a run of the file would send its default provider's calls,
+        // `DAG_AGENT_BASE_URL` included. The planner never fails over.
+        Some(input) => ProviderSet::from(
+            ProviderSet::from_env(input.dag())
+                .context("invalid provider settings")?
+                .into_default(),
+        ),
+        // A goal has no pipeline file, so only `DAG_AGENT_BASE_URL` can move it.
+        None => ProviderSet::from(Provider::from_env(None)),
+    };
     // Read before `ResponseCache::new` creates `runs/`.
     let recorded = cache_path
         .try_exists()
@@ -264,7 +288,13 @@ async fn plan(args: PlanArgs) -> anyhow::Result<()> {
         ResponseCache::new(cache_path),
     )));
 
-    let request = PlanRequest::Goal(&goal);
+    let request = match &input {
+        Some(input) => PlanRequest::Refine {
+            input,
+            instruction: &goal,
+        },
+        None => PlanRequest::Goal(&goal),
+    };
     let mut report = |attempt: &InvalidAttempt<'_>| {
         eprintln!(
             "attempt {} failed validation: {}",
@@ -300,6 +330,37 @@ async fn plan(args: PlanArgs) -> anyhow::Result<()> {
     )
     .context("could not write to stdout")?;
     Ok(())
+}
+
+/// Loads the pipeline file that `plan --refine` changes.
+///
+/// Warns if it has more nodes than a refined pipeline may have. Unless
+/// `output_chosen` (`--output` or `--dry-run` was given), refuses a file
+/// that the default output would overwrite.
+fn load_refine_input(path: &Path, output_chosen: bool) -> anyhow::Result<RefineInput> {
+    let input = RefineInput::load(path)
+        .with_context(|| format!("could not load the pipeline to refine `{}`", path.display()))?;
+    if input.node_count() > MAX_NODES {
+        eprintln!(
+            "warning: `{}` has {} nodes; a refined pipeline may have at most {MAX_NODES}, so the instruction must remove some",
+            path.display(),
+            input.node_count()
+        );
+    }
+    // A path that cannot be canonicalized, such as a default output that
+    // does not exist yet, is not the input.
+    let same_file = match (
+        fs::canonicalize(path),
+        fs::canonicalize(DEFAULT_PLAN_OUTPUT),
+    ) {
+        (Ok(input), Ok(output)) => input == output,
+        _ => false,
+    };
+    ensure!(
+        output_chosen || !same_file,
+        "`{DEFAULT_PLAN_OUTPUT}` is the default output; pass --output to choose where the refined pipeline goes (--output {DEFAULT_PLAN_OUTPUT} overwrites it)"
+    );
+    Ok(input)
 }
 
 /// Returns `runs/plan_<h>.jsonl`, where `<h>` is the first 12 hex
