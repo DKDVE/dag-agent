@@ -1,6 +1,6 @@
 # 08 — Load the cache once (in-memory index)
 
-**Status:** Plan approved
+**Status:** In progress
 **Backlog item:** 08 · **Depends on:** 01 (format versions and the newer-line check, AC9 of item 01) — met: item 01 is `Done`
 
 ## What
@@ -294,24 +294,24 @@ Recorded from the person's answers.
 
 ### Benchmarks
 
-Filled in steps 1 and 7.
+Filled in steps 1 and 7. Command: AC1's, criterion's median point estimate (`target/criterion/<id>/new/estimates.json`, `median.point_estimate`), as item 05 did. Machine: Intel Core i5-10300H, 8 threads, WSL2 Linux 6.6.87.2, x86_64; `rustc 1.100.1 (20ddd0171 2026-11-25)`. `master` numbers from `80d8ab9` sources, 2026-12-20.
 
 | Benchmark | `master` median | Branch median |
 |---|---|---|
-| `cache_lookup_1000/last` | | |
-| `cache_lookup_1000/first` | | |
-| `cache_lookup_1000_v1/last` | | |
-| `cache_lookup_1000_v1/first` | | |
+| `cache_lookup_1000/last` | 431.9 µs | |
+| `cache_lookup_1000/first` | 633.6 µs | |
+| `cache_lookup_1000_v1/last` | 836.1 µs | |
+| `cache_lookup_1000_v1/first` | 1,524.8 µs | |
 | `cache_lookup_10000_v1/first` | n/a | |
-| `cache_load_1000_v1` | n/a (AC2 bound: 1.2 × `master`'s `cache_lookup_1000_v1/first`) | |
+| `cache_load_1000_v1` | n/a (AC2 bound: 1.2 × 1,524.8 µs = 1,829.8 µs) | |
 
 ### Memory
 
-Filled in steps 1 and 7.
+Filled in steps 1 and 7. `python3 bench/cache_rss.py` (5 runs per file) on `target/release/dag-agent` from `cargo build --release --locked`; stripped size by `strip -o` a copy and `stat -c %s`. `master` from `80d8ab9` sources.
 
 | Measurement | `master` | Branch |
 |---|---|---|
-| Median max RSS, 10-line file (KiB) | | |
-| Median max RSS, 10,000-line file (KiB) | | |
-| Difference (AC10 bound: 2,048 KiB) | | |
-| Stripped release binary (bytes) | | |
+| Median max RSS, 10-line file (KiB) | 6,144 | |
+| Median max RSS, 10,000-line file (KiB) | 50,704 | |
+| Difference (AC10 bound: 2,048 KiB) | 44,560 | |
+| Stripped release binary (bytes) | 7,824,968 | |
