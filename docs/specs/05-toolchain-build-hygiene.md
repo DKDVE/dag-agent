@@ -94,15 +94,17 @@ Recorded from the person's answers on 2026-12-18.
 
 `env -u FREELLMAPI_API_KEY -u DAG_AGENT_API_KEY cargo bench --locked --bench core`, criterion's median point estimate (`target/criterion/<id>/new/estimates.json`, `median.point_estimate`). Machine: Intel Core i5-10300H, 8 threads, 7 GiB RAM, WSL2 Linux 6.6.87.2, x86_64. `rustc 1.100.1 (20ddd0171 2026-11-25)`.
 
-| Benchmark | Before: default release profile, commit `82498a7` | After: Decision 05.7 profile |
+| Benchmark | Before: default release profile, commit `82498a7` | After: Decision 05.7 profile, commit `5f4cae5` |
 |---|---|---|
-| `topological_sort` | 525.1 ns | — |
-| `cache_key` | 2,630.9 ns | — |
-| `replay_pipeline` | 352.9 µs | — |
-| `cache_lookup_1000/last` | 584.1 µs | — |
-| `cache_lookup_1000/first` | 890.9 µs | — |
-| `cache_lookup_1000_v1/last` | 1,140.6 µs | — |
-| `cache_lookup_1000_v1/first` | 1,704.2 µs | — |
+| `topological_sort` | 525.1 ns | 445.5 ns |
+| `cache_key` | 2,630.9 ns | 2,673.5 ns |
+| `replay_pipeline` | 352.9 µs | 210.7 µs |
+| `cache_lookup_1000/last` | 584.1 µs | 588.9 µs |
+| `cache_lookup_1000/first` | 890.9 µs | 707.0 µs |
+| `cache_lookup_1000_v1/last` | 1,140.6 µs | 941.9 µs |
+| `cache_lookup_1000_v1/first` | 1,704.2 µs | 1,544.0 µs |
+
+One criterion run per profile on a WSL2 laptop, so differences of a few per cent are within noise. No benchmark got measurably slower with `opt-level = "s"`: `cache_key` is within 2 %, and `replay_pipeline` and the cache lookups were faster, which fat LTO across crates can explain but this run does not prove.
 
 ## How
 
