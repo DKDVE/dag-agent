@@ -51,6 +51,7 @@
 - Every feature has a spec in docs/specs/ and moves through the status gates in docs/specs/README.md
 - What/why first, then how, then code. Never write code for a spec whose Status is not `Plan approved`
 - Only a person sets `Approved`, `Plan approved` and `Done`. Never set them yourself
+- In approved spec text you may, without asking, update stale path:line references and add dated '(resolved by item NN)' notes; never change wording, decisions or acceptance criteria
 - Commands: /write-specs (specs only), /next-feature (one stage of one item), /verify (full gate)
 - Subagents: spec-reviewer (before a spec goes to a person), rust-reviewer (before Ready to merge)
 - Questions that only affect how a later item is built go in that spec's Open questions marked "(plan stage)"; they don't block approval and don't start a new review round
