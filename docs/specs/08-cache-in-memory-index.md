@@ -294,24 +294,24 @@ Recorded from the person's answers.
 
 ### Benchmarks
 
-Filled in steps 1 and 7. Command: AC1's, criterion's median point estimate (`target/criterion/<id>/new/estimates.json`, `median.point_estimate`), as item 05 did. Machine: Intel Core i5-10300H, 8 threads, WSL2 Linux 6.6.87.2, x86_64; `rustc 1.100.1 (20ddd0171 2026-11-25)`. `master` numbers from `80d8ab9` sources, 2026-12-20.
+Filled in steps 1 and 7. Command: AC1's, criterion's median point estimate (`target/criterion/<id>/new/estimates.json`, `median.point_estimate`), as item 05 did. Machine: Intel Core i5-10300H, 8 threads, WSL2 Linux 6.6.87.2, x86_64; `rustc 1.100.1 (20ddd0171 2026-11-25)`. `master` numbers from `80d8ab9` sources, 2026-12-20, taken twice: in step 1 and again right after the branch run (from a worktree of `master`); the table gives the second, back-to-back run, with step 1's in brackets. Branch numbers from `151cf94`.
 
 | Benchmark | `master` median | Branch median |
 |---|---|---|
-| `cache_lookup_1000/last` | 431.9 µs | |
-| `cache_lookup_1000/first` | 633.6 µs | |
-| `cache_lookup_1000_v1/last` | 836.1 µs | |
-| `cache_lookup_1000_v1/first` | 1,524.8 µs | |
-| `cache_lookup_10000_v1/first` | n/a | |
-| `cache_load_1000_v1` | n/a (AC2 bound: 1.2 × 1,524.8 µs = 1,829.8 µs) | |
+| `cache_lookup_1000/last` | 540.1 µs (431.9) | 3.06 µs |
+| `cache_lookup_1000/first` | 660.1 µs (633.6) | 2.85 µs |
+| `cache_lookup_1000_v1/last` | 866.4 µs (836.1) | 3.44 µs |
+| `cache_lookup_1000_v1/first` | 1,435.3 µs (1,524.8) | 3.39 µs |
+| `cache_lookup_10000_v1/first` | n/a | 3.43 µs |
+| `cache_load_1000_v1` | n/a (AC2 bound: 1.2 × 1,435.3 µs = 1,722.4 µs; with step 1's run, 1,829.8 µs) | 1,404.6 µs |
 
 ### Memory
 
-Filled in steps 1 and 7. `python3 bench/cache_rss.py` (5 runs per file) on `target/release/dag-agent` from `cargo build --release --locked`; stripped size by `strip -o` a copy and `stat -c %s`. `master` from `80d8ab9` sources.
+Filled in steps 1 and 7. `python3 bench/cache_rss.py` (5 runs per file) on `target/release/dag-agent` from `cargo build --release --locked`; stripped size by `strip -o` a copy and `stat -c %s`. `master` from `80d8ab9` sources, branch from `151cf94`, same session.
 
 | Measurement | `master` | Branch |
 |---|---|---|
-| Median max RSS, 10-line file (KiB) | 6,144 | |
-| Median max RSS, 10,000-line file (KiB) | 50,704 | |
-| Difference (AC10 bound: 2,048 KiB) | 44,560 | |
-| Stripped release binary (bytes) | 7,824,968 | |
+| Median max RSS, 10-line file (KiB) | 6,144 | 6,144 |
+| Median max RSS, 10,000-line file (KiB) | 50,704 | 7,236 |
+| Difference (AC10 bound: 2,048 KiB) | 44,560 | 1,092 |
+| Stripped release binary (bytes) | 7,824,968 | 7,839,272 (+14,304) |
