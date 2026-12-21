@@ -130,10 +130,9 @@ async fn rig_rejects_unsupported_provider() {
 #[tokio::test]
 async fn rig_rejects_tools_without_implementation() {
     let mut spec = node("openai:auto");
-    spec.agent.tools.push(ToolSpec {
-        name: "search".into(),
-        description: "Search the web".into(),
-    });
+    spec.agent
+        .tools
+        .push(ToolSpec::new("search", "Search a list", "search.wasm"));
     let result = RigNodeExecutor::new()
         .execute(&spec, &HashMap::new(), &RunContext::default())
         .await;

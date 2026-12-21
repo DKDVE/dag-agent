@@ -1,6 +1,7 @@
 //! TOML parsing and pipeline configuration types.
 
 mod error;
+mod tools;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -8,6 +9,8 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 pub use error::ConfigError;
+pub(crate) use tools::{hash_folder, LoadedTool};
+pub use tools::{ToolLimits, ToolSpec};
 
 /// A complete pipeline: a directed acyclic graph of agent nodes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -194,16 +197,6 @@ impl AgentSpec {
     }
 }
 
-/// A tool made available to an agent.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ToolSpec {
-    /// Name the model uses to call the tool.
-    pub name: String,
-    /// Description of the tool shown to the model.
-    pub description: String,
-}
-
 /// Resource limits for a single node. Omitted fields take their default value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -318,7 +311,8 @@ impl Dag {
         }
     }
 
-    /// Loads a pipeline from the TOML file at `path` and validates it.
+    /// Loads a pipeline from the TOML file at `path`, validates it, and
+    /// reads the files of its tools ([`Dag::load_tools`]).
     ///
     /// # Errors
     ///
@@ -327,19 +321,24 @@ impl Dag {
     /// if an input names a node that does not exist, if the inputs form a
     /// cycle, if a provider setting is out of range, or if the provider
     /// sections, `default_provider` or a node's `providers` or
-    /// `model_overrides` do not fit together.
+    /// `model_overrides` do not fit together. A pipeline with tools also
+    /// fails if a tool is invalid, and for any reason of
+    /// [`Dag::load_tools`].
     pub fn from_toml(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
         let path = path.as_ref();
         let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
             path: path.to_path_buf(),
             source,
         })?;
-        Self::parse(&text, path)
+        let mut dag = Self::parse(&text, path)?;
+        dag.load_tools(path.parent().unwrap_or(Path::new("")))?;
+        Ok(dag)
     }
 
     /// Parses pipeline TOML from a string and validates it, as
     /// [`Dag::from_toml`] does for a file. `path` is only used in error
-    /// messages; nothing is read from it.
+    /// messages; nothing is read from it, and the files of tools are not
+    /// read either: see [`Dag::load_tools`].
     ///
     /// # Errors
     ///
@@ -377,7 +376,7 @@ impl Dag {
         Ok(dag)
     }
 
-    /// Checks the provider settings, node IDs, models, routes and inputs,
+    /// Checks the provider settings, node IDs, models, routes, tools and inputs,
     /// and rejects cycles. [`Dag::parse`] and [`Dag::from_toml`] call it; call
     /// it yourself after building or editing a `Dag` in code.
     ///
@@ -427,6 +426,7 @@ impl Dag {
         for node in &self.nodes {
             node.validate_model()?;
             node.validate_route(&defined, default)?;
+            node.validate_tools()?;
             for input in &node.inputs {
                 if !by_id.contains_key(input.as_str()) {
                     return Err(ConfigError::UnknownInput {
@@ -588,7 +588,7 @@ mod tests {
             model = "openai:auto"
             preamble = "p"
             budget = { max_tokens = 100, timeout_ms = 5 }
-            tools = [{ name = "search", description = "Search the web" }]
+            tools = [{ name = "search", description = "Search a list", module = "search.wasm" }]
             "#,
         )?;
 
@@ -599,10 +599,7 @@ mod tests {
                 agent: AgentSpec {
                     model: "openai:auto".into(),
                     preamble: "p".into(),
-                    tools: vec![ToolSpec {
-                        name: "search".into(),
-                        description: "Search the web".into(),
-                    }],
+                    tools: vec![ToolSpec::new("search", "Search a list", "search.wasm")],
                     providers: vec![],
                     model_overrides: BTreeMap::new(),
                 },
