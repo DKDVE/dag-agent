@@ -79,6 +79,53 @@ async fn tool_less_lines_have_no_tools_hash() {
     }
 }
 
+/// Runs `--diff` on two files.
+fn diff(old: &Path, new: &Path) -> Output {
+    run(&[OsStr::new("--diff"), old.as_os_str(), new.as_os_str()])
+}
+
+/// The same literal output is expected with and without the feature (AC9b).
+#[test]
+fn diff_names_tools_changed_in_every_build() {
+    let line = |key: &str, tools_hash: Option<&str>| {
+        let mut line = serde_json::json!({
+            "version": 1,
+            "key": key,
+            "node_id": "calc",
+            "response": format!("{key}\n"),
+            "ts": "t",
+            "components": {
+                "input_hash": "i",
+                "preamble_hash": "p",
+                "document_hash": null,
+                "model": "openai:auto",
+                "max_tokens": 4096,
+            },
+            "upstream": {},
+        });
+        if let Some(hash) = tools_hash {
+            line["tools_hash"] = hash.into();
+        }
+        format!("{line}\n")
+    };
+    let expected = "~ changed: calc\n    tools changed\n--- calc (run 1)\n+++ calc (run 2)\n\
+                    @@ -1 +1 @@\n-one\n+two\n";
+    let dir = tempfile::tempdir().unwrap();
+    let (old, new) = (dir.path().join("old.jsonl"), dir.path().join("new.jsonl"));
+    for (before, after) in [
+        (Some("h1"), Some("h2")),
+        (None, Some("h2")),
+        (Some("h1"), None),
+    ] {
+        std::fs::write(&old, line("one", before)).unwrap();
+        std::fs::write(&new, line("two", after)).unwrap();
+        let output = diff(&old, &new);
+        assert_eq!(std::str::from_utf8(&output.stdout).unwrap(), expected);
+        assert_eq!(stderr(&output), "");
+        assert_eq!(output.status.code(), Some(1));
+    }
+}
+
 /// A build without the feature refuses the pipeline when it loads, whether
 /// or not the module exists.
 #[cfg(not(feature = "wasm-tools"))]
@@ -235,6 +282,49 @@ mod with_feature {
             .unwrap();
         module.set_modified(old).unwrap();
         assert_eq!(key_of(dir.path()), before);
+    }
+
+    #[tokio::test]
+    async fn diff_names_tools_changed() {
+        let dir = project("folders = [\"data\"]");
+        let path = |name: &str| dir.path().join(name);
+        fs::create_dir(path("data")).unwrap();
+        fs::write(path("data/x"), "1").unwrap();
+        let config = path("p.toml");
+        let toml = fs::read_to_string(&config).unwrap();
+        let dag = Dag::from_toml(&config).unwrap();
+        let lines = record(&dag, &path("old.jsonl"), &[("calc", "3\n")]).await;
+        assert_eq!(lines[0]["version"], 1);
+        assert_eq!(lines[0]["tools_hash"].as_str().unwrap().len(), 64);
+
+        type Edit<'a> = (&'a str, &'a str, String);
+        let edits: [Edit; 3] = [
+            ("module", "add.wasm", "other".into()),
+            ("folder", "data/x", "2".into()),
+            (
+                "description",
+                "p.toml",
+                toml.replace("Adds two", "Sums two"),
+            ),
+        ];
+        for (name, file, contents) in edits {
+            let original = fs::read(path(file)).unwrap();
+            fs::write(path(file), contents).unwrap();
+            let dag = Dag::from_toml(&config).unwrap();
+            let new = path(&format!("{name}.jsonl"));
+            record(&dag, &new, &[("calc", "4\n")]).await;
+            fs::write(path(file), original).unwrap();
+
+            let output = diff(&path("old.jsonl"), &new);
+            assert_eq!(
+                std::str::from_utf8(&output.stdout).unwrap(),
+                "~ changed: calc\n    tools changed\n--- calc (run 1)\n+++ calc (run 2)\n\
+                 @@ -1 +1 @@\n-3\n+4\n",
+                "{name}"
+            );
+            assert_eq!(stderr(&output), "", "{name}");
+            assert_eq!(output.status.code(), Some(1), "{name}");
+        }
     }
 
     #[test]
