@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 pub use error::ConfigError;
 #[cfg(feature = "wasm-tools")]
-pub(crate) use tools::{hash_folder, FolderError, LoadedFolder};
+pub(crate) use tools::{hash_folder, LoadedFolder};
 pub use tools::{ToolLimits, ToolSpec};
 
 /// A complete pipeline: a directed acyclic graph of agent nodes.

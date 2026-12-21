@@ -30,6 +30,9 @@ use dag_agent::nodes::{Jitter, RetryEvent, RetryObserver};
 pub enum Reply {
     /// A successful chat completion whose message is this text.
     Ok(String),
+    /// A chat completion that asks for these tool calls, each a tool name
+    /// and its arguments as JSON text.
+    Tools(Vec<(String, String)>),
     /// A failure with this status, headers and body.
     Status(u16, Vec<(&'static str, String)>, String),
 }
@@ -42,6 +45,45 @@ impl Reply {
     pub fn status(code: u16) -> Self {
         Self::Status(code, vec![], String::new())
     }
+
+    /// Asks for one call of `tool` per input, all in one reply.
+    pub fn tools(tool: &str, inputs: &[&str]) -> Self {
+        let arguments = |input| serde_json::json!({ "input": input }).to_string();
+        Self::Tools(
+            inputs
+                .iter()
+                .map(|input| (tool.to_owned(), arguments(input)))
+                .collect(),
+        )
+    }
+}
+
+/// Returns the body of a chat completion that asks for `calls`.
+fn tool_call_completion(calls: &[(String, String)]) -> String {
+    let calls: Vec<_> = calls
+        .iter()
+        .enumerate()
+        .map(|(i, (name, arguments))| {
+            serde_json::json!({
+                "id": format!("call_{i}"),
+                "type": "function",
+                "function": { "name": name, "arguments": arguments }
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "id": "chatcmpl-test",
+        "object": "chat.completion",
+        "created": 0,
+        "model": "auto",
+        "choices": [{
+            "index": 0,
+            "message": { "role": "assistant", "content": null, "tool_calls": calls },
+            "finish_reason": "tool_calls"
+        }],
+        "usage": { "prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2 }
+    })
+    .to_string()
 }
 
 /// Returns the body of a chat completion whose message is `text`.
@@ -157,6 +199,7 @@ pub async fn serve(
     };
     let (code, extra, body) = match reply.unwrap_or(Reply::status(500)) {
         Reply::Ok(text) => (200, vec![], completion(&text)),
+        Reply::Tools(calls) => (200, vec![], tool_call_completion(&calls)),
         Reply::Status(code, extra, body) => (code, extra, body),
     };
     let mut response = format!(

@@ -9,22 +9,28 @@ use rig::completion::FinishReason;
 use rig::error::ProviderError;
 use rig::http_client::DynHttpClient;
 use rig::providers::openai::{OpenAI, OpenAIConfig};
-use rig::run::PromptError;
+use rig::run::{PromptError, PromptResponse};
 use rig::AgentBuilder;
 
 use crate::config::NodeSpec;
-use crate::engine::{self, NodeError, NodeExecutor, NodeResponse};
+use crate::engine::{self, NodeError, NodeExecutor, NodeResponse, ToolCall};
 use crate::state::RunContext;
 
 use super::failover::{call_with_failover, Failover, Step};
 use super::provider::{Provider, ProviderSet};
 use super::retry::{FullJitter, Jitter, RetryObserver};
+#[cfg(feature = "wasm-tools")]
+use super::wasm::{Toolbox, WasmTools};
 
 /// User message for nodes without inputs, since providers require one.
 const NO_INPUTS_PROMPT: &str = "Complete the task described in your instructions.";
 
 /// Longest part of a source document that is sent to a model, in characters.
 const MAX_DOCUMENT_CHARS: usize = 8000;
+
+/// What an attempt that is not retried gives: the reply and the tool calls
+/// behind it, or the tool failure that fails the node.
+pub(super) type Answer = Result<(PromptResponse, Vec<ToolCall>), NodeError>;
 
 /// Runs nodes against an OpenAI-compatible endpoint.
 ///
@@ -44,6 +50,9 @@ pub struct RigNodeExecutor {
     observer: Option<Arc<dyn RetryObserver>>,
     /// Transport used instead of rig's shared reqwest client, if set.
     http: Option<DynHttpClient>,
+    /// Runs the tools of nodes that have any.
+    #[cfg(feature = "wasm-tools")]
+    wasm_tools: WasmTools,
 }
 
 impl RigNodeExecutor {
@@ -67,6 +76,8 @@ impl RigNodeExecutor {
             jitter: Arc::new(FullJitter),
             observer: None,
             http: None,
+            #[cfg(feature = "wasm-tools")]
+            wasm_tools: WasmTools::new(),
         }
     }
 
@@ -88,6 +99,14 @@ impl RigNodeExecutor {
     /// This ties dag-agent's public API to rig's transport type.
     pub fn with_http_client(mut self, http: DynHttpClient) -> Self {
         self.http = Some(http);
+        self
+    }
+
+    /// Runs tools with `tools`, whose compiled modules and count of calls
+    /// are shared with its clones.
+    #[cfg(feature = "wasm-tools")]
+    pub fn with_wasm_tools(mut self, tools: WasmTools) -> Self {
+        self.wasm_tools = tools;
         self
     }
 
@@ -141,6 +160,10 @@ impl NodeExecutor for RigNodeExecutor {
     /// 401, 403 and other 4xx errors except 429 fail the node without trying
     /// another provider.
     ///
+    /// The model may call the node's tools, at most `budget.max_tool_calls`
+    /// times. Only the calls of the attempt that gave the reply are in
+    /// [`NodeResponse::tool_calls`].
+    ///
     /// # Errors
     ///
     /// - [`NodeError::ProviderError`] if the provider is unsupported, a base
@@ -151,14 +174,17 @@ impl NodeExecutor for RigNodeExecutor {
     ///   starts `all providers failed: ` and names each. Every exact copy of
     ///   an API key in an error message is replaced with `<redacted>`.
     /// - [`NodeError::ValidationError`] if a model name is empty, a provider
-    ///   in the route is not in this executor's set, an input is missing, or
-    ///   the node declares tools, which have no implementation yet.
+    ///   in the route is not in this executor's set, an input is missing, a
+    ///   tool is broken, was not loaded or needs the `wasm-tools` feature, or
+    ///   a folder it may read changed since the pipeline was loaded.
     /// - [`NodeError::BudgetExhausted`] if the reply is cut off at
-    ///   `budget.max_tokens` or the tool-call limit is reached.
+    ///   `budget.max_tokens`, the model asks for more tool calls than
+    ///   allowed, or a call exceeds its fuel or memory limit.
     /// - [`NodeError::Timeout`] if the last provider's attempt gets no reply
     ///   before its cap or the node's deadline ([`engine::deadline_for`]), or
     ///   the budget runs out before its turn; it names the attempts per
-    ///   provider. A timeout is never retried on the same provider.
+    ///   provider. A timeout is never retried on the same provider. Also if
+    ///   a tool call exceeds its time limit.
     async fn execute(
         &self,
         spec: &NodeSpec,
@@ -175,17 +201,19 @@ impl NodeExecutor for RigNodeExecutor {
             parse_model(model)?;
             route.push(Step { provider, model });
         }
-        if let Some(tool) = spec.agent.tools.first() {
+        // Always an error in a build without the `wasm-tools` feature.
+        for tool in &spec.agent.tools {
             tool.loaded().map_err(NodeError::ValidationError)?;
-            return Err(NodeError::ValidationError(format!(
-                "tool `{}` has no implementation",
-                tool.name
-            )));
         }
         let prompt: Arc<str> = Arc::from(user_message(spec, inputs, ctx)?);
 
         let budget = &spec.budget;
-        // One model call per round of tool calls, plus one for the final answer.
+        // A broken tool is found before any call is made.
+        #[cfg(feature = "wasm-tools")]
+        let toolbox =
+            &Toolbox::new(&self.wasm_tools, &spec.agent.tools, budget.max_tool_calls).await?;
+        // One model call per round of tool calls, plus one for the final
+        // answer. A reply can hold several calls, so the toolbox counts them.
         let max_turns = usize::try_from(budget.max_tool_calls)
             .unwrap_or(usize::MAX)
             .saturating_add(1);
@@ -207,24 +235,33 @@ impl NodeExecutor for RigNodeExecutor {
                 let client = self.build_client(provider, &key);
                 // Chat Completions rather than rig's default Responses API,
                 // which OpenAI-compatible servers often lack.
-                let agent = Arc::new(
-                    AgentBuilder::new(client.chat(parse_model(model)?))
-                        .preamble(&spec.agent.preamble)
-                        .max_tokens(u64::from(budget.max_tokens))
-                        .default_max_turns(max_turns)
-                        .build(),
-                );
+                // Owned, since the attempts outlive this call.
+                let model: Arc<str> = Arc::from(parse_model(model)?);
                 let prompt = Arc::clone(&prompt);
                 let attempt = move || {
-                    let (agent, prompt) = (Arc::clone(&agent), Arc::clone(&prompt));
-                    async move { agent.prompt(&*prompt).run().await }
+                    let agent = AgentBuilder::new(client.chat(&*model))
+                        .preamble(&spec.agent.preamble)
+                        .max_tokens(u64::from(budget.max_tokens))
+                        .default_max_turns(max_turns);
+                    let prompt = Arc::clone(&prompt);
+                    #[cfg(feature = "wasm-tools")]
+                    let (agent, calls) = toolbox.attach(agent);
+                    let agent = agent.build();
+                    async move {
+                        let result = agent.prompt(&*prompt).run().await;
+                        #[cfg(feature = "wasm-tools")]
+                        let answer = calls.finish(result).await;
+                        #[cfg(not(feature = "wasm-tools"))]
+                        let answer = result.map(|response| Answer::Ok((response, Vec::new())));
+                        answer
+                    }
                 };
                 Ok((key, attempt))
             },
         )
         .await?;
 
-        let response = served.value;
+        let (response, tool_calls) = served.value?;
         let finish_reason = response
             .completion_calls()
             .last()
@@ -238,7 +275,7 @@ impl NodeExecutor for RigNodeExecutor {
         if let (Some(event), Some(observer)) = (&served.failover, &self.observer) {
             observer.on_failover(event);
         }
-        Ok(NodeResponse::served(response.output(), served.served_by))
+        Ok(NodeResponse::served(response.output(), served.served_by).with_tool_calls(tool_calls))
     }
 }
 

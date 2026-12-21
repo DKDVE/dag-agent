@@ -1,5 +1,6 @@
 //! Runs WebAssembly tools in a sandbox (spec 07, Design 5).
 
+mod agent;
 mod host;
 
 use std::collections::HashMap;
@@ -19,6 +20,7 @@ use crate::config::{LoadedFolder, ToolLimits, ToolSpec};
 use crate::engine::{NodeError, ToolResult};
 use crate::hash::sha256_hex;
 
+pub(super) use agent::Toolbox;
 use host::{Host, Stop};
 
 /// Runs tools, each call in a WebAssembly sandbox of its own.
@@ -74,7 +76,7 @@ impl WasmTools {
     /// Returns [`NodeError::ValidationError`] if a `.wasm` file was not
     /// loaded ([`Dag::load_tools`](crate::config::Dag::load_tools)), changed
     /// since, or is not a component a tool can be.
-    pub(crate) async fn prepare(&self, tools: &[ToolSpec]) -> Result<(), NodeError> {
+    async fn prepare(&self, tools: &[ToolSpec]) -> Result<(), NodeError> {
         for tool in tools {
             self.module(tool).await?;
         }

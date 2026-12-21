@@ -2,12 +2,15 @@
 //! and are in the module `with_feature`; the others run in every build. None
 //! of them call an LLM.
 
+#[cfg(feature = "wasm-tools")]
+mod common;
+
 use std::ffi::OsStr;
 use std::path::Path;
 use std::process::{Command, Output};
 
 use dag_agent::config::Dag;
-use dag_agent::engine;
+use dag_agent::engine::{self, NodeExecutor};
 use dag_agent::nodes::MockNodeExecutor;
 use dag_agent::replay::{CachedExecutor, ResponseCache};
 use dag_agent::state::RunContext;
@@ -50,11 +53,14 @@ fn pipeline(extra: &str) -> String {
 /// Runs `dag` over a mock that gives each node of `responses` its text,
 /// recording into the new file `cache`, and returns the file's lines.
 async fn record(dag: &Dag, cache: &Path, responses: &[(&str, &str)]) -> Vec<Value> {
+    run_cached(dag, cache, MockNodeExecutor::new(responses.iter().copied())).await
+}
+
+/// Runs `dag` over `executor` with the cache file `cache` in front, and
+/// returns the file's lines.
+async fn run_cached(dag: &Dag, cache: &Path, executor: impl NodeExecutor + 'static) -> Vec<Value> {
     let layers = engine::topological_sort(&dag.nodes).unwrap();
-    let executor = CachedExecutor::new(
-        Box::new(MockNodeExecutor::new(responses.iter().copied())),
-        ResponseCache::new(cache.to_path_buf()),
-    );
+    let executor = CachedExecutor::new(Box::new(executor), ResponseCache::new(cache.to_path_buf()));
     engine::execute(&layers, &executor, &RunContext::default())
         .await
         .unwrap();
@@ -154,13 +160,14 @@ mod with_feature {
     use std::fs::{self, File};
 
     use std::collections::HashMap;
-    use std::sync::LazyLock;
+    use std::sync::{Arc, LazyLock};
     use std::time::{Duration, Instant, SystemTime};
 
-    use dag_agent::config::{ConfigError, ToolSpec};
-    use dag_agent::engine::{NodeError, ToolResult};
-    use dag_agent::nodes::WasmTools;
+    use dag_agent::config::{ConfigError, ProviderSpec, ToolSpec};
+    use dag_agent::engine::{NodeError, NodeResponse, ToolCall, ToolResult};
+    use dag_agent::nodes::{Provider, RigNodeExecutor, WasmTools};
 
+    use super::common::{no_env, MockServer, Reply, Zero};
     use super::*;
 
     /// 50 MiB, the most a granted folder may hold (AC12).
@@ -417,6 +424,302 @@ mod with_feature {
         }
     }
 
+    /// An executor whose provider is `server`, that waits zero before a
+    /// retry and runs tools with `tools`.
+    fn executor(server: &MockServer, tools: WasmTools) -> RigNodeExecutor {
+        let spec = ProviderSpec {
+            base_url: Some(server.url.clone()),
+            ..ProviderSpec::default()
+        };
+        RigNodeExecutor::with_provider(
+            Provider::from_config(Some(&spec), &no_env).with_api_key("key"),
+        )
+        .with_jitter(Arc::new(Zero))
+        .with_wasm_tools(tools)
+    }
+
+    /// Loads the pipeline in `dir` and runs its node `calc` against `server`,
+    /// without a cache.
+    async fn run_node(dir: &Path, server: &MockServer) -> Result<NodeResponse, NodeError> {
+        let dag = Dag::from_toml(dir.join("p.toml")).unwrap();
+        let executor = executor(server, TOOLS.clone());
+        executor
+            .execute(&dag.nodes[0], &HashMap::new(), &RunContext::default())
+            .await
+    }
+
+    /// Runs a node whose model calls the probe once with `input` and would
+    /// then answer; checks that it is not asked again, and returns the error.
+    async fn node_error(dir: &Path, input: &str) -> NodeError {
+        let script = vec![Reply::tools("probe", &[input]), Reply::ok("done")];
+        let server = MockServer::start(script).await;
+        let error = run_node(dir, &server).await.unwrap_err();
+        assert_eq!(server.count(), 1, "`{input}`: {error}");
+        error
+    }
+
+    /// A project whose tool is the committed `add.wasm`.
+    fn add_project(extra: &str) -> tempfile::TempDir {
+        let dir = project(extra);
+        let add = Path::new(FIXTURES).join("add.wasm");
+        fs::copy(add, dir.path().join("add.wasm")).unwrap();
+        dir
+    }
+
+    /// The contents of the tool results in a request, in order.
+    fn tool_results(request: &common::Request) -> Vec<&str> {
+        let messages = request.body["messages"].as_array().unwrap();
+        messages
+            .iter()
+            .filter(|message| message["role"] == "tool")
+            .map(|message| message["content"].as_str().unwrap())
+            .collect()
+    }
+
+    /// A recorded call of `add` that succeeded.
+    fn ok_call(input: &str, output: &str) -> ToolCall {
+        ToolCall::new("add", input, ToolResult::Ok(output.into()))
+    }
+
+    #[tokio::test]
+    async fn tool_call_round_trip() {
+        let dir = add_project("");
+        let script = vec![Reply::tools("add", &["19 23"]), Reply::ok("It is 42.")];
+        let server = MockServer::start(script).await;
+        let response = run_node(dir.path(), &server).await.unwrap();
+        assert_eq!(response.output, "It is 42.");
+        assert_eq!(response.tool_calls, [ok_call("19 23", "42")]);
+
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        // The model is offered the tool, and then sent its result.
+        let function = &requests[0].body["tools"][0]["function"];
+        assert_eq!(function["name"], "add");
+        assert_eq!(function["description"], "Adds two integers.");
+        assert_eq!(function["parameters"]["required"][0], "input");
+        assert_eq!(tool_results(&requests[1]), ["42"]);
+    }
+
+    #[tokio::test]
+    async fn tool_error_is_returned_to_model() {
+        let dir = add_project("");
+        let script = vec![Reply::tools("add", &["1"]), Reply::ok("sorry")];
+        let server = MockServer::start(script).await;
+        let response = run_node(dir.path(), &server).await.unwrap();
+        assert_eq!(response.output, "sorry");
+        assert_eq!(tool_results(&server.requests()[1]), ["give two integers"]);
+    }
+
+    #[tokio::test]
+    async fn tool_calls_are_recorded() {
+        let dir = add_project("");
+        let mut script = vec![
+            Reply::tools("add", &["1 2", "x 2"]),
+            Reply::Tools(vec![("add".into(), "{\"a\":1}".into())]),
+        ];
+        script.push(Reply::ok("done"));
+        let server = MockServer::start(script).await;
+        let dag = Dag::from_toml(dir.path().join("p.toml")).unwrap();
+        let cache = dir.path().join("run.jsonl");
+        let lines = run_cached(&dag, &cache, executor(&server, TOOLS.clone())).await;
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0]["version"], 1);
+        let bad = "the arguments must be an object with a string field `input`";
+        assert_eq!(
+            lines[0]["tool_calls"],
+            serde_json::json!([
+                {"name": "add", "input": "1 2", "result": {"ok": "3"}},
+                {"name": "add", "input": "x 2", "result": {"err": "x: invalid digit found in string"}},
+                {"name": "add", "input": "{\"a\":1}", "result": {"err": bad}},
+            ])
+        );
+        assert_eq!(tool_results(&server.requests()[2])[2], bad);
+    }
+
+    #[tokio::test]
+    async fn tool_run_replays_offline() {
+        let dir = add_project("");
+        let script = vec![Reply::tools("add", &["2 3"]), Reply::ok("five\n")];
+        let server = MockServer::start(script).await;
+        let config = dir.path().join("p.toml");
+        let dag = Dag::from_toml(&config).unwrap();
+        let cache = dir.path().join("run.jsonl");
+        let tools = WasmTools::new();
+        run_cached(&dag, &cache, executor(&server, tools.clone())).await;
+        assert_eq!((server.count(), tools.calls()), (2, 1));
+
+        // Another process would load the pipeline again.
+        let dag = Dag::from_toml(&config).unwrap();
+        let tools = WasmTools::new();
+        run_cached(&dag, &cache, executor(&server, tools.clone())).await;
+        assert_eq!((server.count(), tools.calls()), (2, 0));
+
+        // The binary, with no provider to reach.
+        let output = run(&[
+            OsStr::new("--config"),
+            config.as_os_str(),
+            OsStr::new("--cache"),
+            cache.as_os_str(),
+            OsStr::new("--replay"),
+        ]);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        let stdout = std::str::from_utf8(&output.stdout).unwrap();
+        assert!(stdout.contains("five"), "{stdout}");
+        assert_eq!(server.count(), 2);
+    }
+
+    #[tokio::test]
+    async fn tool_call_limit_is_enforced() {
+        let limited = |max: u32| {
+            let dir = add_project("");
+            let toml = pipeline("").replace(
+                "\n\n[[nodes.tools]]",
+                &format!("\nbudget = {{ max_tool_calls = {max} }}\n\n[[nodes.tools]]"),
+            );
+            fs::write(dir.path().join("p.toml"), toml).unwrap();
+            dir
+        };
+        let exceeded = Err(NodeError::BudgetExhausted(
+            "the model asked for more than 2 tool calls".into(),
+        ));
+        let dir = limited(2);
+        // Within one reply: the third call does not run.
+        let script = vec![Reply::tools("add", &["1 1", "1 1", "1 1"]), Reply::ok("x")];
+        let server = MockServer::start(script).await;
+        assert_eq!(run_node(dir.path(), &server).await, exceeded);
+        assert_eq!(server.count(), 1);
+        // Across replies.
+        let script = vec![
+            Reply::tools("add", &["1 1", "1 1"]),
+            Reply::tools("add", &["1 1"]),
+            Reply::ok("x"),
+        ];
+        let server = MockServer::start(script).await;
+        assert_eq!(run_node(dir.path(), &server).await, exceeded);
+        assert_eq!(server.count(), 2);
+        // Exactly at the limit, in one reply and one reply each.
+        for script in [
+            vec![Reply::tools("add", &["1 1", "1 1"]), Reply::ok("x")],
+            vec![
+                Reply::tools("add", &["1 1"]),
+                Reply::tools("add", &["1 1"]),
+                Reply::ok("x"),
+            ],
+        ] {
+            let server = MockServer::start(script).await;
+            assert_eq!(run_node(dir.path(), &server).await.unwrap().output, "x");
+        }
+        // No tool may be called at all.
+        let server = MockServer::start(vec![Reply::tools("add", &["1 1"])]).await;
+        assert!(matches!(
+            run_node(limited(0).path(), &server).await,
+            Err(NodeError::BudgetExhausted(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn changed_folder_fails_the_node() {
+        let dir = probe_project("folders = [\"data\"]");
+        fs::create_dir(dir.path().join("data")).unwrap();
+        fs::write(dir.path().join("data/x"), "old").unwrap();
+        let dag = Dag::from_toml(dir.path().join("p.toml")).unwrap();
+        fs::write(dir.path().join("data/x"), "new").unwrap();
+        let execute = |script| async {
+            let server = MockServer::start(script).await;
+            executor(&server, TOOLS.clone())
+                .execute(&dag.nodes[0], &HashMap::new(), &RunContext::default())
+                .await
+        };
+        let script = vec![Reply::tools("probe", &["read data/x"]), Reply::ok("new")];
+        assert_eq!(
+            execute(script).await,
+            Err(NodeError::ValidationError(
+                "folder `data` changed since the pipeline was loaded; load it again".into()
+            ))
+        );
+        // An answer made without the tool does not depend on the folder.
+        assert_eq!(execute(vec![Reply::ok("x")]).await.unwrap().output, "x");
+    }
+
+    #[tokio::test]
+    async fn retry_records_only_the_last_attempt() {
+        let dir = add_project("");
+        let script = vec![
+            Reply::tools("add", &["1 1"]),
+            Reply::status(503),
+            Reply::tools("add", &["2 2"]),
+            Reply::ok("four"),
+        ];
+        let server = MockServer::start(script).await;
+        let response = run_node(dir.path(), &server).await.unwrap();
+        assert_eq!(response.output, "four");
+        assert_eq!(response.tool_calls, [ok_call("2 2", "4")]);
+        assert_eq!(server.count(), 4);
+    }
+
+    #[tokio::test]
+    async fn invalid_module_fails_before_any_request() {
+        let server = MockServer::start(vec![Reply::ok("x")]).await;
+        // Not WebAssembly.
+        let dir = project("");
+        let error = run_node(dir.path(), &server).await.unwrap_err().to_string();
+        assert!(
+            error.contains("tool `add` cannot be used") && error.contains("not a valid component"),
+            "{error}"
+        );
+        // An empty component, which exports nothing.
+        fs::write(dir.path().join("add.wasm"), b"\0asm\x0d\0\x01\0").unwrap();
+        let error = run_node(dir.path(), &server).await.unwrap_err().to_string();
+        assert!(error.contains("does not export `run"), "{error}");
+        // Changed after it was loaded.
+        let dir = add_project("");
+        let dag = Dag::from_toml(dir.path().join("p.toml")).unwrap();
+        fs::write(dir.path().join("add.wasm"), "other").unwrap();
+        let error = executor(&server, WasmTools::new())
+            .execute(&dag.nodes[0], &HashMap::new(), &RunContext::default())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("changed since the pipeline was loaded"),
+            "{error}"
+        );
+        assert_eq!(server.count(), 0);
+    }
+
+    /// A runtime can only shut down once the thread running the tool has
+    /// ended, and the tool's own limits would let it run for a minute.
+    #[tokio::test]
+    async fn cancelled_node_stops_its_tool() {
+        let limits = format!("limits = {{ fuel = {ENDLESS_FUEL}, timeout_ms = 60000 }}");
+        let dir = probe_project(&limits);
+        let toml = fs::read_to_string(dir.path().join("p.toml")).unwrap();
+        let toml = toml.replace(
+            "\n\n[[nodes.tools]]",
+            "\nbudget = { timeout_ms = 500 }\n\n[[nodes.tools]]",
+        );
+        fs::write(dir.path().join("p.toml"), toml).unwrap();
+        // Compiled first, so the node's time goes to the call.
+        probe_ok(dir.path(), "echo").await;
+
+        let elapsed = tokio::task::spawn_blocking(move || {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let started = Instant::now();
+            runtime.block_on(async {
+                let server = MockServer::start(vec![Reply::tools("probe", &["loop"])]).await;
+                let result = run_node(dir.path(), &server).await;
+                assert!(matches!(result, Err(NodeError::Timeout(_))), "{result:?}");
+                assert_eq!(server.count(), 1);
+            });
+            drop(runtime);
+            started.elapsed()
+        })
+        .await
+        .unwrap();
+        assert!(elapsed >= Duration::from_millis(500), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
+    }
+
     #[tokio::test]
     async fn runaway_tool_is_stopped() {
         let dir = probe_project("");
@@ -428,8 +731,13 @@ mod with_feature {
                 "tool `probe` exceeded its fuel limit of 5000000000".into()
             ))
         );
-        // Fuel, which is the same everywhere, ends it before the clock does.
+        // Fuel, which is the same everywhere, ends it before the clock does,
+        // or this would be a `Timeout`.
         assert!(started.elapsed() < Duration::from_secs(4), "{started:?}");
+        assert_eq!(
+            node_error(dir.path(), "loop").await,
+            NodeError::BudgetExhausted("tool `probe` exceeded its fuel limit of 5000000000".into())
+        );
     }
 
     #[tokio::test]
@@ -441,6 +749,10 @@ mod with_feature {
             Err(NodeError::BudgetExhausted(
                 "tool `probe` exceeded its memory limit of 64 MiB".into()
             ))
+        );
+        assert_eq!(
+            node_error(dir.path(), "grow 100").await,
+            NodeError::BudgetExhausted("tool `probe` exceeded its memory limit of 64 MiB".into())
         );
     }
 
@@ -461,6 +773,10 @@ mod with_feature {
         );
         let (low, high) = (Duration::from_millis(1800), Duration::from_millis(2200));
         assert!((low..=high).contains(&elapsed), "{elapsed:?}");
+        assert_eq!(
+            node_error(dir.path(), "loop").await,
+            NodeError::Timeout("tool `probe` exceeded its time limit of 2000 ms".into())
+        );
     }
 
     #[tokio::test]
