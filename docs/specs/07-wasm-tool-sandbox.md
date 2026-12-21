@@ -347,7 +347,7 @@ Machine: Intel i5-10300H, 8 threads, WSL2; rustc 1.100.1 (20ddd0171 2026-11-25).
 | `f8f5bb8`, default | 7,877,704 bytes (+0.51 %) | 155 s |
 | `f8f5bb8`, `--features wasm-tools` | 16,215,264 bytes | 371 s |
 
-The default build compiles no new crate, so its shorter time is noise. Packaged crate: 191,128 bytes, limit 204,800.
+The default build compiles no new crate, so its shorter time is noise. Packaged crate: 191,128 bytes at `f8f5bb8`, about 191,180 with the README's size note added; limit 204,800. `cargo package --list` shows no file from `tests/`, so no fixture needed excluding.
 
 AC7, medians, with `add.wasm` (51.6 kB):
 
@@ -360,10 +360,10 @@ AC7, medians, with `add.wasm` (51.6 kB):
 
 The two laptop runs differ by about half; the cause was not investigated. The CI numbers decide the first-call limit (Decision 07.16); the `wasm-tools` job writes them to its summary.
 
-### Build notes (2026-12-21)
+### Notes from the build (2026-12-21)
 
-- **Stopping a call needs a helper thread.** Design 5 says no ticker thread is needed. That left a race: a call checking its flag because another call was stopped could miss its own stop and run on to its fuel limit. A stopped call that has not ended yet now gets a short-lived thread that advances the epoch every 10 ms until it has. `src/nodes/wasm/mod.rs::tests::calls_stopped_together_all_stop` widens the race with a `#[cfg(test)]` pause: it failed 5 of 5 runs without the fix and passed 5 of 5 with it.
+- **Departure from the plan: stopping a call uses a helper thread.** Design 5 says "No ticker thread is needed". Without one there was a race: a call checking its flag because another call was stopped could miss its own stop and run on to its fuel limit. A stopped call that has not ended yet now gets a short-lived thread that advances the epoch every 10 ms until it has. Calls that end by themselves start no thread. `src/nodes/wasm/mod.rs::tests::calls_stopped_together_all_stop` widens the race with a `#[cfg(test)]` pause: it failed 5 of 5 runs without the fix and passed 5 of 5 with it.
 - **Open files are limited.** A call with more than 256 files, folders and listings open at once fails the node (`src/nodes/wasm/host.rs::tests::open_files_are_limited`). Otherwise a tool could use up the process's descriptors, and would see an error that depends on the machine.
 - **CI also runs the AC7 benchmark,** report only, because Decision 07.16 needs that number. Only `runaway_tool_is_stopped` and `wall_clock_limit_is_enforced` run one at a time there; on the laptop held to 2 cores, the test step took about 45 s without compiling.
 - **Changes from the plan's details:** `wasmtime-wasi-io` is a third direct optional dependency (it was already compiled as a dependency of the others). The filesystem overrides are one typed wrapper. The agent loop is in a file of its own, `src/nodes/wasm/agent.rs`. Steps 8 and 9 are one commit, as are 12 and 13. Every node now builds its agent once per attempt. `probe.wasm` is 213 kB. `cancelled_node_stops_its_tool` drops the node's future instead of waiting for its timeout.
-- **Review:** the rust-reviewer found nothing blocking. Six of its seven findings were fixed in `f8f5bb8`; the seventh, that tool time counts towards an attempt's time, is documented in the README. That a tool importing `wasi:http` can start was checked by hand, and has no test in the repository.
+- **Review:** the rust-reviewer found nothing blocking. Six of its seven findings were fixed in `f8f5bb8`; the seventh, that tool time counts towards an attempt's time, is documented in the README. One of the fixes, linking a tool that imports `wasi:http`, is covered by `tests/wasm_tools.rs::http_request_is_denied` with a third committed fixture, `http.wasm`: the tool runs, and its request fails the node with `access denied: wasi:http/types@…`. CI needs no WebAssembly toolchain for it; only rebuilding a fixture does.

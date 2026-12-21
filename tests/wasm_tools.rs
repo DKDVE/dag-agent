@@ -850,6 +850,32 @@ mod with_feature {
         assert_eq!(probe_ok(dir.path(), "print").await, "printed");
     }
 
+    /// A tool built with an HTTP client can be loaded and run. Only its
+    /// request is denied, at the first `wasi:http` function it calls, and
+    /// that fails the node without asking the model again.
+    #[tokio::test]
+    async fn http_request_is_denied() {
+        let dir = project("");
+        let http = Path::new(FIXTURES).join("http.wasm");
+        fs::copy(http, dir.path().join("http.wasm")).unwrap();
+        let toml = pipeline("")
+            .replace("\"add\"", "\"http\"")
+            .replace("add.wasm", "http.wasm");
+        fs::write(dir.path().join("p.toml"), toml).unwrap();
+
+        assert_eq!(probe_ok(dir.path(), "hello").await, "hello");
+
+        let server = MockServer::start(vec![Reply::tools("http", &["send"])]).await;
+        match run_node(dir.path(), &server).await {
+            Err(NodeError::ValidationError(message)) => assert!(
+                message.starts_with("tool `http` failed: access denied: wasi:http/types@"),
+                "{message}"
+            ),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(server.count(), 1);
+    }
+
     #[tokio::test]
     async fn granted_folder_is_read_only() {
         let dir = probe_project("folders = [\"data/prices\"]");
