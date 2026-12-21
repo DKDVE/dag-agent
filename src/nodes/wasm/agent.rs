@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use rig::agent::{AgentHook, HookContext, OutcomeAction, OutcomeEvent};
 use rig::message::ToolName;
-use rig::run::{PromptError, PromptResponse};
+use rig::run::PromptResponse;
 use rig::tool::{DynamicTool, ToolExecutionError, ToolOutput};
 use rig::AgentBuilder;
 use serde_json::{json, Value};
@@ -208,36 +208,32 @@ pub(in crate::nodes) struct Attempt {
 }
 
 impl Attempt {
-    /// Turns the result of the attempt's run into its answer.
+    /// Returns the tool failure that ended the attempt's run, if one did.
     ///
-    /// A tool failure is part of the answer and not an error, so it is
-    /// neither retried nor passed to another provider.
-    ///
-    /// # Errors
-    ///
-    /// The run's own error, if no tool failure caused it.
-    pub(in crate::nodes) async fn finish(
-        self,
-        result: Result<PromptResponse, PromptError>,
-    ) -> Result<Answer, PromptError> {
-        let (calls, fatal) = match self.log.entries() {
-            Some(mut entries) => (std::mem::take(&mut entries.calls), entries.fatal.take()),
-            None => {
-                let error = "the tool call log's lock was poisoned".into();
-                (Vec::new(), Some(NodeError::ValidationError(error)))
-            }
-        };
-        if let Some(error) = fatal {
-            return Ok(Err(error));
+    /// It is part of the answer and not an error of the run, so it is neither
+    /// retried nor passed to another provider.
+    pub(in crate::nodes) fn failure(&self) -> Option<NodeError> {
+        match self.log.entries() {
+            Some(mut entries) => entries.fatal.take(),
+            None => Some(poisoned()),
         }
-        let response = result?;
-        if !calls.is_empty() {
-            if let Err(error) = check_unchanged(self.tools).await {
-                return Ok(Err(error));
-            }
-        }
-        Ok(Ok((response, calls)))
     }
+
+    /// Turns the response of a run without a tool failure into its answer.
+    pub(in crate::nodes) async fn finish(self, response: PromptResponse) -> Answer {
+        let calls = match self.log.entries() {
+            Some(mut entries) => std::mem::take(&mut entries.calls),
+            None => return Err(poisoned()),
+        };
+        if !calls.is_empty() {
+            check_unchanged(self.tools).await?;
+        }
+        Ok((response, calls))
+    }
+}
+
+fn poisoned() -> NodeError {
+    NodeError::ValidationError("the tool call log's lock was poisoned".into())
 }
 
 /// Checks that the granted folders still have the contents whose hashes are

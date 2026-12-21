@@ -250,7 +250,11 @@ impl NodeExecutor for RigNodeExecutor {
                     async move {
                         let result = agent.prompt(&*prompt).run().await;
                         #[cfg(feature = "wasm-tools")]
-                        let answer = calls.finish(result).await;
+                        let answer = match (calls.failure(), result) {
+                            (Some(error), _) => Ok(Err(error)),
+                            (None, Ok(response)) => Ok(calls.finish(response).await),
+                            (None, Err(error)) => Err(error),
+                        };
                         #[cfg(not(feature = "wasm-tools"))]
                         let answer = result.map(|response| Answer::Ok((response, Vec::new())));
                         answer
