@@ -24,6 +24,7 @@
 | NL plan | `plan "goal"` | LLM generates a validated DAG |
 | Document input | `--input paper.txt` | Pass a source document to root nodes |
 | Interactive TUI | `--ui` | Live DAG view, keybinding-driven |
+| Sandboxed tools | `--features wasm-tools` | Models call WebAssembly tools (experimental, off by default) |
 | OpenAI-compatible | Any endpoint | FreeLLMAPI, OpenAI, vLLM, Ollama |
 
 ## Quick Start
@@ -144,7 +145,7 @@ diff out1.txt out2.txt && echo "byte-identical"
 ./target/release/dag-agent --diff runs/run1.jsonl runs/run2.jsonl
 ```
 
-`--diff` pairs the two runs by node ID and reports each node once. When a node's cache key changed, it names what changed: `model` and `max_tokens` with their old and new values, the preamble, the input or the `--input` document. An input that changed only because an upstream node's response changed is reported as such. Each changed response is followed by a unified diff. For example, after editing only `writer`'s preamble:
+`--diff` pairs the two runs by node ID and reports each node once. When a node's cache key changed, it names what changed: `model` and `max_tokens` with their old and new values, the preamble, the input, the `--input` document or the node's tools (`tools changed`: a tool's description, module, limits or granted files). An input that changed only because an upstream node's response changed is reported as such. Each changed response is followed by a unified diff. For example, after editing only `writer`'s preamble:
 
 ```text
 ~ changed: writer
@@ -188,15 +189,16 @@ Add `--dry-run` to print the plan without saving it; the session is still record
 
 When the model's answer fails validation (a cycle, a duplicate ID, an unknown input, a TOML syntax error, more than 7 nodes), the error is sent back and the model tries again: 3 repairs by default, so at most 4 calls. `--max-repairs N` sets the number of repairs, from 0 to 10. A provider error, timeout or exhausted budget ends the command at once.
 
-`--refine <file>` takes the goal as an instruction for changing that file. The request goes where a run of the file would go: `DAG_AGENT_BASE_URL` if set, otherwise the file's default provider. The result is written to `--output` (default `generated.toml`), and the input file is only overwritten when `--output` names it. Refining `generated.toml` itself needs an explicit `--output` (or `--dry-run`).
+`--refine <file>` takes the goal as an instruction for changing that file. The request goes where a run of the file would go: `DAG_AGENT_BASE_URL` if set, otherwise the file's default provider. A generated plan cannot declare [tools](#wasm-tools-experimental), and a refined one keeps the original's tools unchanged. Their paths are relative to the pipeline file, so save the refined file next to the original. The result is written to `--output` (default `generated.toml`), and the input file is only overwritten when `--output` names it. Refining `generated.toml` itself needs an explicit `--output` (or `--dry-run`).
 
 Every attempt is recorded in the session's cache file: `runs/plan_<h>.jsonl`, where `<h>` is the first 12 hex characters of the SHA-256 of the goal, or for `--refine` of the input file's bytes followed by the instruction. `--cache <file>` chooses another path. Running the same command again replays the session from that file, with no API key and the same TOML; an attempt the file lacks is a live call, announced with a warning. Since a session replays, a fresh attempt at the same goal needs another `--cache`.
 
 ## Optional features
 
-| Feature | Default | Turning it off |
+| Feature | Default | What it does |
 |---|---|---|
-| `tui` | on | Removes the interactive terminal UI: `ratatui`, `crossterm` and `ascii-dag` are not compiled, and `--ui` is rejected as a usage error. |
+| `tui` | on | The interactive terminal UI. Turned off, `ratatui`, `crossterm` and `ascii-dag` are not compiled, and `--ui` is rejected as a usage error. |
+| `wasm-tools` | off | **Experimental.** Lets a node's model call tools, each a WebAssembly component run in a sandbox (`wasmtime`). Without it, a pipeline that declares a tool is rejected when it is loaded. |
 
 To install or build without the terminal UI:
 
@@ -206,6 +208,105 @@ cargo build --release --no-default-features
 ```
 
 Library users can set `default-features = false` on the `dag-agent` dependency. `/verify` checks that the build without default features compiles; CI also lints and tests it with `cargo clippy --no-default-features --all-targets -- -D warnings` and `cargo test --no-default-features`.
+
+### WASM tools (experimental)
+
+```bash
+cargo install --locked --features wasm-tools dag-agent
+cargo build --release --features wasm-tools
+```
+
+A node declares the tools its model may call:
+
+```toml
+[[nodes]]
+id = "pricing"
+model = "openai:auto"
+preamble = "Answer with the total price. Use the add tool for sums."
+max_tool_calls = 5
+
+[[nodes.tools]]
+name = "add"
+description = "Adds two integers given as text, e.g. \"2 3\"."
+module = "tools/add.wasm"        # relative to the pipeline file, or absolute
+folders = ["data/prices"]        # optional, read-only
+limits = { fuel = 5_000_000_000, memory_mib = 64, timeout_ms = 2000 }  # optional; these are the defaults
+```
+
+- **Sandbox.** A tool has no network, clock or randomness, and sees no files except the folders granted to it, which it can only read. A tool that calls something it is denied, panics or exceeds a limit fails the node, and is not retried. An error the tool returns goes to the model, which can go on.
+- **Limits.** Each call gets its own fuel (a count of executed instructions, the same on every machine), memory and wall-clock time. `max_tool_calls` bounds the calls of a node.
+- **Replay.** Every call and its result is recorded in the cache line of the node, so a replay runs no tool. The tool's module, description, limits and the contents of its folders are part of the cache key. If any of them changed between two runs, `--diff` reports `tools changed`.
+- **Folders.** Paths are relative to the pipeline file and use `/`. A folder may hold at most 50 MiB, and is hashed each time the pipeline is loaded, also for `--validate` and `--replay`. Symlinks are not followed when hashing, and one that leads out of the folder cannot be read. Empty directories count, though Git does not store them, so a checkout without one misses the cache. Hard links between granted files and a folder inside another granted folder are refused. Do not grant the folder that holds the run's own cache file: it changes during the run.
+- **First call.** A tool is compiled once per run, before its node's first model request, and never on a replay. That takes longer for larger tools and on fewer cores; later calls only start the compiled tool.
+
+To make a tool, see [Writing a tool](#writing-a-tool).
+
+## Writing a tool
+
+A tool is a WebAssembly component (WASI 0.2) that exports one function. It gets the text the model wrote and returns text for the model, or an error the model can react to:
+
+```wit
+package dag-agent:tool@0.1.0;
+
+world tool {
+  export run: func(input: string) -> result<string, string>;
+}
+```
+
+In Rust, put that text in `wit/tool.wit` and use these two files:
+
+```toml
+# Cargo.toml
+[package]
+name = "count-words"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = "0.57"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+```
+
+```rust
+// src/lib.rs
+use std::collections::{hash_map::DefaultHasher, HashMap};
+use std::hash::BuildHasherDefault;
+
+wit_bindgen::generate!({ path: "wit", world: "tool" });
+
+type FixedMap<K, V> = HashMap<K, V, BuildHasherDefault<DefaultHasher>>;
+
+struct Tool;
+
+impl Guest for Tool {
+    fn run(input: String) -> Result<String, String> {
+        let mut counts: FixedMap<&str, u64> = FixedMap::default();
+        for word in input.split_whitespace() {
+            *counts.entry(word).or_insert(0) += 1;
+        }
+        Ok(counts.len().to_string())
+    }
+}
+
+export!(Tool);
+```
+
+```bash
+rustup target add wasm32-wasip2
+cargo build --release --target wasm32-wasip2
+# The tool: target/wasm32-wasip2/release/count_words.wasm
+```
+
+Tools get no clock, randomness or network, no setting in this version grants them, and a call to one fails the node. A tool may read files in its granted folders, under the paths the pipeline declares; file times, and anything else that differs between machines, are hidden.
+
+**Rust's default `HashMap` therefore fails**, because it seeds its hasher with random bytes. Use the fixed-seed form above, created with `FixedMap::default()`: `FixedMap::new()` does not compile, because `new` exists only for the default hasher. `HashSet` takes the same hasher, and `BTreeMap` needs none.
 
 ## The TUI
 
@@ -265,7 +366,7 @@ During a run, the cache sits in front of the LLM executor: a hit never reaches t
 | Decision | Choice |
 |---|---|
 | Concurrency | `futures::future::join_all` per layer, on tokio |
-| Cache key | SHA-256(node_id + input + model + preamble + max_tokens + doc_hash) |
+| Cache key | SHA-256(node_id + input + model + preamble + max_tokens + doc_hash); a node with tools adds a hash of its tools and their granted files |
 | Error handling | `thiserror` (library) + `anyhow` (binary) |
 | LLM calls | Every call goes through `ResponseCache`: pipeline runs and `plan`, `--dry-run` included |
 | DAG source | Static TOML (v1), LLM-generated via `plan` (v1.5) |
@@ -335,13 +436,16 @@ src/
 ├── diff.rs          --diff: compares two cache files node by node (binary)
 ├── planner/         Generates or refines a pipeline, repairing invalid answers (binary)
 ├── lib.rs           Public library API: config, engine, nodes, replay, state (unstable while 0.x)
+├── hash.rs          SHA-256 helpers
 ├── config/          TOML parsing and validation
+│   └── tools.rs     Tool declarations, and the hashes of modules and granted folders
 ├── engine/          Topological sort and layer-by-layer execution
 ├── nodes/
 │   ├── llm.rs       Calls the LLM endpoint through rig
 │   ├── provider.rs  Providers, API keys and the provider set
 │   ├── retry.rs     Retries and backoff within one provider
 │   ├── failover.rs  Tries a node's providers in order
+│   ├── wasm/        Sandboxed tools and the calls a model makes (`wasm-tools` feature)
 │   └── mock.rs      Canned outputs for tests
 ├── replay/          Response cache, stored as JSONL and read once per run
 ├── state/           RunContext, shared by all nodes of a run
@@ -362,7 +466,8 @@ tests/
 ├── per_node_hashing.rs  Cache format versions, key components and --diff reasons
 ├── plan_refinement.rs  Repairs, plan --refine and plan sessions that replay
 ├── provider_retries.rs  Provider settings, API keys, retries and backoff
-└── replay.rs        Cache hits and misses
+├── replay.rs        Cache hits and misses
+└── wasm_tools.rs    Tools: sandbox, limits, recording, cache keys and --diff
 ```
 
 The planner's and the TUI's in-process tests are unit tests of the binary, next to their code (`src/planner/*_tests.rs`, `src/ui/*_tests.rs`); `cargo test` runs them.
@@ -379,7 +484,7 @@ The planner's and the TUI's in-process tests are unit tests of the binary, next 
 | ✅ | Document input |
 | ✅ | Interactive TUI |
 | ✅ | OpenAI-compatible endpoints |
-| 🔜 | WASM sandbox |
+| ✅ | WASM sandbox for tools (experimental) |
 | ✅ | Iterative plan refinement |
 | 🔜 | Per-node input hashing |
 | ✅ | Multi-provider failover |
