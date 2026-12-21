@@ -176,6 +176,7 @@ impl NodeExecutor for RigNodeExecutor {
             route.push(Step { provider, model });
         }
         if let Some(tool) = spec.agent.tools.first() {
+            tool.loaded().map_err(NodeError::ValidationError)?;
             return Err(NodeError::ValidationError(format!(
                 "tool `{}` has no implementation",
                 tool.name

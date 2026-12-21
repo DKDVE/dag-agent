@@ -63,9 +63,23 @@ impl ToolSpec {
         }
     }
 
-    /// Returns what [`Dag::load_tools`] read from disk, if it ran.
-    pub(crate) fn loaded(&self) -> Option<&LoadedTool> {
-        self.loaded.as_ref()
+    /// Returns what [`Dag::load_tools`] read from disk, or a message saying
+    /// why there is nothing.
+    pub(crate) fn loaded(&self) -> Result<&LoadedTool, String> {
+        self.loaded.as_ref().ok_or_else(|| {
+            if cfg!(feature = "wasm-tools") {
+                format!(
+                    "the files of tool `{}` were not read; call `Dag::load_tools` first",
+                    self.name
+                )
+            } else {
+                format!(
+                    "tool `{}` needs the `wasm-tools` feature; \
+                     rebuild with `--features wasm-tools`",
+                    self.name
+                )
+            }
+        })
     }
 }
 
@@ -414,6 +428,7 @@ enum Kind {
 
 /// Returns the hash of the folder at `host`, as [`Dag::load_tools`] computes
 /// it.
+#[cfg(any(feature = "wasm-tools", test))]
 pub(crate) fn hash_folder(host: &Path) -> Result<String, FolderError> {
     scan_folder(host).map(|scan| scan.hash)
 }
@@ -589,8 +604,8 @@ mod tests {
         Ok(dag)
     }
 
-    fn loaded(dag: &Dag) -> Option<&LoadedTool> {
-        dag.nodes.first()?.agent.tools.first()?.loaded()
+    fn loaded(dag: &Dag) -> Result<&LoadedTool, String> {
+        dag.nodes[0].agent.tools[0].loaded()
     }
 
     #[test]
@@ -715,7 +730,7 @@ mod tests {
     fn loads_module_and_folder_hashes() -> TestResult {
         let dir = folder(&[("data/x", "1"), ("data/sub/y", "2")])?;
         let dag = load(dir.path(), &["./data/"])?;
-        let tool = loaded(&dag).ok_or("not loaded")?;
+        let tool = loaded(&dag)?;
         assert_eq!(tool.module, dir.path().join("t.wasm"));
         assert_eq!(tool.module_hash, crate::hash::sha256_hex("module"));
         assert_eq!(tool.folders.len(), 1);
@@ -819,7 +834,7 @@ mod tests {
         // A granted folder may itself be a symlink.
         symlink("data", dir.path().join("alias"))?;
         let dag = load(dir.path(), &["alias"])?;
-        let alias = loaded(&dag).ok_or("not loaded")?;
+        let alias = loaded(&dag)?;
         assert_eq!(alias.folders[0].hash, hash()?);
         Ok(())
     }

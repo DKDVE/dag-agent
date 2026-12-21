@@ -9,7 +9,8 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 pub use error::ConfigError;
-pub(crate) use tools::{hash_folder, LoadedTool};
+#[cfg(feature = "wasm-tools")]
+pub(crate) use tools::{hash_folder, FolderError, LoadedTool};
 pub use tools::{ToolLimits, ToolSpec};
 
 /// A complete pipeline: a directed acyclic graph of agent nodes.

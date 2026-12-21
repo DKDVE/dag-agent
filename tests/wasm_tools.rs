@@ -6,6 +6,13 @@ use std::ffi::OsStr;
 use std::path::Path;
 use std::process::{Command, Output};
 
+use dag_agent::config::Dag;
+use dag_agent::engine;
+use dag_agent::nodes::MockNodeExecutor;
+use dag_agent::replay::{CachedExecutor, ResponseCache};
+use dag_agent::state::RunContext;
+use serde_json::Value;
+
 /// Runs the binary with `args`.
 fn run<S: AsRef<OsStr>>(args: &[S]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_dag-agent"))
@@ -40,6 +47,38 @@ fn pipeline(extra: &str) -> String {
     )
 }
 
+/// Runs `dag` over a mock that gives each node of `responses` its text,
+/// recording into the new file `cache`, and returns the file's lines.
+async fn record(dag: &Dag, cache: &Path, responses: &[(&str, &str)]) -> Vec<Value> {
+    let layers = engine::topological_sort(&dag.nodes).unwrap();
+    let executor = CachedExecutor::new(
+        Box::new(MockNodeExecutor::new(responses.iter().copied())),
+        ResponseCache::new(cache.to_path_buf()),
+    );
+    engine::execute(&layers, &executor, &RunContext::default())
+        .await
+        .unwrap();
+    std::fs::read_to_string(cache)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn tool_less_lines_have_no_tools_hash() {
+    let dir = tempfile::tempdir().unwrap();
+    let dag = Dag::from_toml(concat!(env!("CARGO_MANIFEST_DIR"), "/pipeline.toml")).unwrap();
+    let responses = [("researcher", "a"), ("writer", "b"), ("critic", "c")];
+    let lines = record(&dag, &dir.path().join("run.jsonl"), &responses).await;
+    assert_eq!(lines.len(), 3);
+    for line in lines {
+        assert_eq!(line["version"], 1);
+        assert!(line.get("tools_hash").is_none(), "{line}");
+        assert!(line.get("tool_calls").is_none(), "{line}");
+    }
+}
+
 /// A build without the feature refuses the pipeline when it loads, whether
 /// or not the module exists.
 #[cfg(not(feature = "wasm-tools"))]
@@ -67,7 +106,10 @@ fn tools_need_the_feature() {
 mod with_feature {
     use std::fs::{self, File};
 
-    use dag_agent::config::{ConfigError, Dag};
+    use std::collections::HashMap;
+    use std::time::{Duration, SystemTime};
+
+    use dag_agent::config::ConfigError;
 
     use super::*;
 
@@ -91,6 +133,108 @@ mod with_feature {
             let file = File::create(dir.join(format!("data/{i}"))).unwrap();
             file.set_len(*size).unwrap();
         }
+    }
+
+    /// The cache key of the node `calc` of the pipeline in `dir`, loaded
+    /// afresh.
+    fn key_of(dir: &Path) -> String {
+        let dag = Dag::from_toml(dir.join("p.toml")).unwrap();
+        ResponseCache::key_for(&dag.nodes[0], &HashMap::new(), &RunContext::default())
+            .unwrap()
+            .key
+    }
+
+    /// Asserts that all of `keys` differ.
+    fn assert_distinct(keys: &[(&str, String)]) {
+        for (i, (name, key)) in keys.iter().enumerate() {
+            for (other_name, other) in &keys[i + 1..] {
+                assert_ne!(key, other, "{name} and {other_name}");
+            }
+        }
+    }
+
+    #[test]
+    fn tool_change_changes_key() {
+        let dir = project("");
+        let config = dir.path().join("p.toml");
+        fs::create_dir(dir.path().join("data")).unwrap();
+        fs::write(dir.path().join("data/x"), "1").unwrap();
+        fs::create_dir(dir.path().join("same")).unwrap();
+        fs::write(dir.path().join("same/x"), "1").unwrap();
+        let original = key_of(dir.path());
+        let mut keys = vec![("original", original.clone())];
+
+        fs::write(dir.path().join("add.wasm"), "not loadeD").unwrap();
+        keys.push(("module byte", key_of(dir.path())));
+        fs::write(dir.path().join("add.wasm"), "not loaded").unwrap();
+
+        let edits = [
+            ("name", pipeline("").replace("\"add\"", "\"plus\"")),
+            ("description", pipeline("").replace("Adds two", "Sums two")),
+            ("fuel", pipeline("limits = { fuel = 1 }")),
+            ("memory", pipeline("limits = { memory_mib = 1 }")),
+            ("timeout", pipeline("limits = { timeout_ms = 1 }")),
+            ("folder", pipeline("folders = [\"data\"]")),
+            ("other folder", pipeline("folders = [\"same\"]")),
+            ("two folders", pipeline("folders = [\"data\", \"same\"]")),
+            ("no tools", {
+                let text = pipeline("");
+                text[..text.find("[[nodes.tools]]").unwrap()].to_owned()
+            }),
+        ];
+        for (name, text) in edits {
+            fs::write(&config, text).unwrap();
+            keys.push((name, key_of(dir.path())));
+        }
+        assert_distinct(&keys);
+
+        // Written-out defaults and another spelling of a path change nothing.
+        let defaults = "limits = { fuel = 5_000_000_000, memory_mib = 64, timeout_ms = 2000 }";
+        fs::write(&config, pipeline(defaults)).unwrap();
+        assert_eq!(key_of(dir.path()), original);
+        fs::write(&config, pipeline("folders = [\"./data//\"]")).unwrap();
+        let folder = keys.iter().find(|(name, _)| *name == "folder").unwrap();
+        assert_eq!(key_of(dir.path()), folder.1);
+    }
+
+    #[test]
+    fn folder_content_changes_key() {
+        let dir = project("folders = [\"data\"]");
+        let data = dir.path().join("data");
+        fs::create_dir(&data).unwrap();
+        fs::write(data.join("a"), "one").unwrap();
+        fs::write(data.join("b"), "two").unwrap();
+        let original = key_of(dir.path());
+        let mut keys = vec![("original", original.clone())];
+
+        fs::write(data.join("a"), "onE").unwrap();
+        keys.push(("one byte", key_of(dir.path())));
+        fs::write(data.join("a"), "one").unwrap();
+        fs::write(data.join("c"), "").unwrap();
+        keys.push(("added", key_of(dir.path())));
+        fs::rename(data.join("c"), data.join("d")).unwrap();
+        keys.push(("renamed", key_of(dir.path())));
+        fs::remove_file(data.join("d")).unwrap();
+        assert_eq!(key_of(dir.path()), original);
+        fs::remove_file(data.join("b")).unwrap();
+        keys.push(("removed", key_of(dir.path())));
+        assert_distinct(&keys);
+    }
+
+    #[test]
+    fn mtime_does_not_change_key() {
+        let dir = project("folders = [\"data\"]");
+        fs::create_dir(dir.path().join("data")).unwrap();
+        let file = File::create(dir.path().join("data/a")).unwrap();
+        let before = key_of(dir.path());
+        let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        file.set_modified(old).unwrap();
+        let module = File::options()
+            .write(true)
+            .open(dir.path().join("add.wasm"))
+            .unwrap();
+        module.set_modified(old).unwrap();
+        assert_eq!(key_of(dir.path()), before);
     }
 
     #[test]
