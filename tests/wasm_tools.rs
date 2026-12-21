@@ -154,9 +154,12 @@ mod with_feature {
     use std::fs::{self, File};
 
     use std::collections::HashMap;
-    use std::time::{Duration, SystemTime};
+    use std::sync::LazyLock;
+    use std::time::{Duration, Instant, SystemTime};
 
-    use dag_agent::config::ConfigError;
+    use dag_agent::config::{ConfigError, ToolSpec};
+    use dag_agent::engine::{NodeError, ToolResult};
+    use dag_agent::nodes::WasmTools;
 
     use super::*;
 
@@ -363,5 +366,289 @@ mod with_feature {
         sparse_files(dir.path(), &[FOLDER_LIMIT - 1, 1]);
         let output = validate(&dir.path().join("p.toml"));
         assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    }
+
+    const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tools");
+
+    /// Tool settings that never run out of fuel in a test.
+    const ENDLESS_FUEL: u64 = 1_000_000_000_000_000;
+
+    /// A folder with the probe tool and a pipeline whose node `calc` has it
+    /// as its tool `probe`, with `extra` lines in the tool's table.
+    fn probe_project(extra: &str) -> tempfile::TempDir {
+        let dir = project(extra);
+        let probe = Path::new(FIXTURES).join("probe.wasm");
+        fs::copy(probe, dir.path().join("probe.wasm")).unwrap();
+        let toml = pipeline(extra)
+            .replace("\"add\"", "\"probe\"")
+            .replace("add.wasm", "probe.wasm");
+        fs::write(dir.path().join("p.toml"), toml).unwrap();
+        dir
+    }
+
+    /// The tool of the pipeline in `dir`, with its files read.
+    fn tool_of(dir: &Path) -> ToolSpec {
+        let mut dag = Dag::from_toml(dir.join("p.toml")).unwrap();
+        dag.nodes.remove(0).agent.tools.remove(0)
+    }
+
+    /// Shared by the tests, since compiling the probe takes over a second in
+    /// a debug build.
+    static TOOLS: LazyLock<WasmTools> = LazyLock::new(WasmTools::new);
+
+    /// Calls the probe of the project in `dir` with `input`.
+    async fn probe(dir: &Path, input: &str) -> Result<ToolResult, NodeError> {
+        TOOLS.call(&tool_of(dir), input).await
+    }
+
+    /// The error text the tool itself returned.
+    async fn probe_err(dir: &Path, input: &str) -> String {
+        match probe(dir, input).await {
+            Ok(ToolResult::Err(text)) => text,
+            other => panic!("`{input}`: {other:?}"),
+        }
+    }
+
+    /// The text the tool returned.
+    async fn probe_ok(dir: &Path, input: &str) -> String {
+        match probe(dir, input).await {
+            Ok(ToolResult::Ok(text)) => text,
+            other => panic!("`{input}`: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn runaway_tool_is_stopped() {
+        let dir = probe_project("");
+        probe_ok(dir.path(), "echo").await;
+        let started = Instant::now();
+        assert_eq!(
+            probe(dir.path(), "loop").await,
+            Err(NodeError::BudgetExhausted(
+                "tool `probe` exceeded its fuel limit of 5000000000".into()
+            ))
+        );
+        // Fuel, which is the same everywhere, ends it before the clock does.
+        assert!(started.elapsed() < Duration::from_secs(4), "{started:?}");
+    }
+
+    #[tokio::test]
+    async fn memory_limit_is_enforced() {
+        let dir = probe_project("");
+        assert_eq!(probe_ok(dir.path(), "grow 32").await, "32");
+        assert_eq!(
+            probe(dir.path(), "grow 100").await,
+            Err(NodeError::BudgetExhausted(
+                "tool `probe` exceeded its memory limit of 64 MiB".into()
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn wall_clock_limit_is_enforced() {
+        let dir = probe_project(&format!("limits = {{ fuel = {ENDLESS_FUEL} }}"));
+        let (tools, tool) = (&*TOOLS, tool_of(dir.path()));
+        // Compiled first: only the call itself is timed.
+        tools.call(&tool, "echo").await.unwrap();
+        let started = Instant::now();
+        let result = tools.call(&tool, "loop").await;
+        let elapsed = started.elapsed();
+        assert_eq!(
+            result,
+            Err(NodeError::Timeout(
+                "tool `probe` exceeded its time limit of 2000 ms".into()
+            ))
+        );
+        let (low, high) = (Duration::from_millis(1800), Duration::from_millis(2200));
+        assert!((low..=high).contains(&elapsed), "{elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn limits_can_be_overridden_per_tool() {
+        let dir = probe_project("limits = { memory_mib = 128 }");
+        assert_eq!(probe_ok(dir.path(), "grow 100").await, "100");
+        let dir = probe_project("limits = { fuel = 10 }");
+        assert_eq!(
+            probe(dir.path(), "echo").await,
+            Err(NodeError::BudgetExhausted(
+                "tool `probe` exceeded its fuel limit of 10".into()
+            ))
+        );
+    }
+
+    /// All calls share one engine, so a stop must reach only its own call.
+    #[tokio::test]
+    async fn stopping_one_call_leaves_the_others() {
+        let tools = WasmTools::new();
+        let limits =
+            |timeout| format!("limits = {{ fuel = {ENDLESS_FUEL}, timeout_ms = {timeout} }}");
+        let (short, long) = (probe_project(&limits(100)), probe_project(&limits(700)));
+        let (short, long) = (tool_of(short.path()), tool_of(long.path()));
+        tools.call(&short, "echo").await.unwrap();
+        let started = Instant::now();
+        let (first, second) = tokio::join!(tools.call(&short, "loop"), async {
+            let result = tools.call(&long, "loop").await;
+            (result, started.elapsed())
+        });
+        let timeout = |ms| {
+            Err(NodeError::Timeout(format!(
+                "tool `probe` exceeded its time limit of {ms} ms"
+            )))
+        };
+        assert_eq!(first, timeout(100));
+        assert_eq!(second.0, timeout(700));
+        assert!(second.1 >= Duration::from_millis(700), "{:?}", second.1);
+        assert_eq!(tools.calls(), 3);
+    }
+
+    #[tokio::test]
+    async fn sandbox_denies_host_access() {
+        let dir = probe_project("");
+        // Opening a file is an error the tool sees; there is no folder at all.
+        for input in ["read /etc/passwd", "read p.toml", "list .", "write x"] {
+            probe_err(dir.path(), input).await;
+        }
+        // The others stop the tool and name what it called.
+        for (input, denied) in [
+            ("clock", "wasi:clocks/wall-clock@"),
+            ("instant", "wasi:clocks/monotonic-clock@"),
+            ("sleep", "wasi:clocks/monotonic-clock@"),
+            ("random", "wasi:random/random@"),
+            ("default-map a", "wasi:random/"),
+            ("socket", "wasi:sockets/"),
+            ("resolve", "wasi:sockets/"),
+        ] {
+            match probe(dir.path(), input).await {
+                Err(NodeError::ValidationError(message)) => assert!(
+                    message.starts_with(&format!("tool `probe` failed: access denied: {denied}")),
+                    "`{input}`: {message}"
+                ),
+                other => panic!("`{input}`: {other:?}"),
+            }
+        }
+        let host = probe_ok(dir.path(), "host").await;
+        assert_eq!(host, "args 0, vars 0, stdin 0");
+        assert_eq!(probe_ok(dir.path(), "print").await, "printed");
+    }
+
+    #[tokio::test]
+    async fn granted_folder_is_read_only() {
+        let dir = probe_project("folders = [\"data/prices\"]");
+        let data = dir.path().join("data/prices");
+        fs::create_dir_all(data.join("empty")).unwrap();
+        fs::write(data.join("a.txt"), "one").unwrap();
+        let before = File::open(data.join("a.txt")).unwrap().metadata().unwrap();
+        assert_eq!(probe_ok(dir.path(), "read data/prices/a.txt").await, "one");
+        for input in [
+            "write data/prices/a.txt",
+            "write data/prices/new",
+            "append data/prices/a.txt",
+            "mkdir data/prices/new",
+            "rmdir data/prices/empty",
+            "remove data/prices/a.txt",
+            "rename data/prices/a.txt data/prices/b.txt",
+            "link data/prices/a.txt data/prices/b.txt",
+            "symlink a.txt b.txt",
+            "touch data/prices/a.txt",
+        ] {
+            probe_err(dir.path(), input).await;
+        }
+        let mut names: Vec<_> = fs::read_dir(&data)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["a.txt", "empty"]);
+        assert_eq!(fs::read_to_string(data.join("a.txt")).unwrap(), "one");
+        let after = File::open(data.join("a.txt")).unwrap().metadata().unwrap();
+        assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn granted_folder_does_not_leak() {
+        use std::os::unix::fs::symlink;
+        let dir = probe_project("folders = [\"data\"]");
+        let data = dir.path().join("data");
+        fs::create_dir(&data).unwrap();
+        fs::write(data.join("a.txt"), "one").unwrap();
+        fs::write(dir.path().join("secret"), "secret").unwrap();
+        symlink("a.txt", data.join("inside")).unwrap();
+        symlink("../secret", data.join("outside")).unwrap();
+        symlink(dir.path().join("secret"), data.join("absolute")).unwrap();
+        symlink("..", data.join("parent")).unwrap();
+
+        assert_eq!(probe_ok(dir.path(), "read data/inside").await, "one");
+        for path in [
+            "data/../secret",
+            "data/outside",
+            "data/absolute",
+            "data/parent/secret",
+            "secret",
+            "/etc/passwd",
+        ] {
+            probe_err(dir.path(), &format!("read {path}")).await;
+        }
+        probe_err(dir.path(), "list data/parent").await;
+    }
+
+    /// What the folder hash does not cover is hidden from the tool.
+    #[tokio::test]
+    async fn file_times_and_order_are_hidden() {
+        let dir = probe_project("folders = [\"data\"]");
+        let data = dir.path().join("data");
+        fs::create_dir_all(data.join("sub")).unwrap();
+        let mut names: Vec<String> = (0..40).map(|i| format!("f{}", i * 7 % 40)).collect();
+        for name in &names {
+            fs::write(data.join(name), name).unwrap();
+        }
+        names.push("sub".into());
+        names.sort();
+        assert_eq!(probe_ok(dir.path(), "list data").await, names.join(" "));
+        assert_eq!(
+            probe_ok(dir.path(), "stat f10").await,
+            "links 1 size 3 times 0"
+        );
+        assert_eq!(
+            probe_ok(dir.path(), "stat sub").await,
+            "links 1 size 0 times 0"
+        );
+        assert_eq!(probe_ok(dir.path(), "stat").await, "links 1 size 0 times 0");
+        // Numbered in the order they are first asked about.
+        assert_eq!(
+            probe_ok(dir.path(), "identity f9 f1 f9").await,
+            "1:1 2:2 1:1"
+        );
+    }
+
+    #[tokio::test]
+    async fn fixed_seed_hashmap_works() {
+        let dir = probe_project("");
+        assert_eq!(probe_ok(dir.path(), "fixed-map a b a").await, "2");
+        let error = probe(dir.path(), "default-map a b a").await.unwrap_err();
+        assert!(error.to_string().contains("wasi:random/"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn broken_tool_fails_with_its_cause() {
+        let dir = probe_project("");
+        for (input, cause) in [
+            (
+                "panic",
+                "wasm trap: wasm `unreachable` instruction executed",
+            ),
+            ("exit", "it exited with code 3"),
+        ] {
+            assert_eq!(
+                probe(dir.path(), input).await,
+                Err(NodeError::ValidationError(format!(
+                    "tool `probe` failed: {cause}"
+                ))),
+                "{input}"
+            );
+        }
+        // The next call starts afresh.
+        assert_eq!(probe_ok(dir.path(), "echo a b").await, "a b");
+        assert_eq!(probe_err(dir.path(), "fail no luck").await, "no luck");
     }
 }

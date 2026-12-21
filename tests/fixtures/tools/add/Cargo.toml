@@ -1,0 +1,19 @@
+[package]
+name = "add"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Not part of any workspace above it.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = "0.57"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

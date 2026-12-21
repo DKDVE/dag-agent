@@ -49,6 +49,9 @@ wasmtime = { version = "48.0", optional = true, default-features = false, featur
     "parallel-compilation",
 ] }
 wasmtime-wasi = { version = "48.0", optional = true, default-features = false, features = ["p2"] }
+# Already built for wasmtime-wasi, which does not re-export the linker function
+# of `wasi:io/error`; direct use adds no crate.
+wasmtime-wasi-io = { version = "48.0", optional = true, default-features = false }
 # Both already built for rig-core; direct use adds no crate.
 fastrand = "2.5"
 httpdate = "1.0"
@@ -68,7 +71,7 @@ default = ["tui"]
 # The interactive terminal UI (`--ui`).
 tui = ["dep:ratatui", "dep:crossterm", "dep:ascii-dag"]
 # WebAssembly tools that nodes can call, in a sandbox (experimental).
-wasm-tools = ["dep:wasmtime", "dep:wasmtime-wasi"]
+wasm-tools = ["dep:wasmtime", "dep:wasmtime-wasi", "dep:wasmtime-wasi-io"]
 
 [[bench]]
 name = "core"
