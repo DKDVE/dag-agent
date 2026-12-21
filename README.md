@@ -200,21 +200,31 @@ Every attempt is recorded in the session's cache file: `runs/plan_<h>.jsonl`, wh
 | `tui` | on | The interactive terminal UI. Turned off, `ratatui`, `crossterm` and `ascii-dag` are not compiled, and `--ui` is rejected as a usage error. |
 | `wasm-tools` | off | **Experimental.** Lets a node's model call tools, each a WebAssembly component run in a sandbox (`wasmtime`). The stripped release binary grows by 8.3 MB, to 16,215,264 bytes (x86_64 Linux). Without it, a pipeline that declares a tool is rejected when it is loaded. |
 
-To install or build without the terminal UI:
+To install or build without the terminal UI, use one of these:
 
 ```bash
+# From crates.io
 cargo install --locked --no-default-features dag-agent
+
+# Or inside a clone of this repository
 cargo build --release --no-default-features
 ```
 
-Library users can set `default-features = false` on the `dag-agent` dependency. `/verify` checks that the build without default features compiles; CI also lints and tests it with `cargo clippy --no-default-features --all-targets -- -D warnings` and `cargo test --no-default-features`.
+Library users can set `default-features = false` on the `dag-agent` dependency. CI builds, lints and tests this configuration with `cargo clippy --no-default-features --all-targets -- -D warnings` and `cargo test --no-default-features`.
 
 ### WASM tools (experimental)
 
+Use one of these:
+
 ```bash
+# From crates.io
 cargo install --locked --features wasm-tools dag-agent
+
+# Or inside a clone of this repository
 cargo build --release --features wasm-tools
 ```
+
+To install from a local checkout instead of crates.io, use `cargo install --locked --features wasm-tools --path <checkout>`.
 
 A node declares the tools its model may call:
 
@@ -253,7 +263,15 @@ world tool {
 }
 ```
 
-In Rust, put that text in `wit/tool.wit` and use these two files:
+In Rust, start a library crate and a folder for the interface:
+
+```bash
+cargo new --lib count-words
+cd count-words
+mkdir wit
+```
+
+Put that text in `wit/tool.wit`, and replace the generated `Cargo.toml` and `src/lib.rs` with these two files:
 
 ```toml
 # Cargo.toml
@@ -486,8 +504,10 @@ The planner's and the TUI's in-process tests are unit tests of the binary, next 
 | ✅ | OpenAI-compatible endpoints |
 | ✅ | WASM sandbox for tools (experimental) |
 | ✅ | Iterative plan refinement |
-| 🔜 | Per-node input hashing |
+| ✅ | Per-node input hashing |
+| ✅ | Configurable provider, retries and backoff |
 | ✅ | Multi-provider failover |
+| ✅ | In-memory cache index |
 | 🔜 | `cargo publish` |
 
 ## License
