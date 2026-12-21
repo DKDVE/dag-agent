@@ -4,6 +4,7 @@
 
 **Describe a goal → get a validated pipeline → run it → replay it byte-identical → diff two runs in CI.**
 
+[![crates.io](https://img.shields.io/crates/v/dag-agent.svg)](https://crates.io/crates/dag-agent)
 ![Rust 1.97.1+](https://img.shields.io/badge/rust-1.97.1%2B-orange?logo=rust)
 [![CI](https://github.com/DKDVE/dag-agent/actions/workflows/dag-agent.yml/badge.svg?branch=master)](https://github.com/DKDVE/dag-agent/actions/workflows/dag-agent.yml)
 ![Clippy: clean](https://img.shields.io/badge/clippy-clean-brightgreen)
@@ -508,7 +509,7 @@ The planner's and the TUI's in-process tests are unit tests of the binary, next 
 | ✅ | Configurable provider, retries and backoff |
 | ✅ | Multi-provider failover |
 | ✅ | In-memory cache index |
-| 🔜 | `cargo publish` |
+| ✅ | `cargo publish` |
 
 ## License
 
