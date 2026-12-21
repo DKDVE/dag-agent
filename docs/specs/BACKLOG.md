@@ -115,3 +115,5 @@ Observation, not conclusion (corrected 2026-12-21): run 50723807229 flags a `--v
 New observation, not conclusion: this pattern fits intermittent interference on the shared runner more than a cause in any one measurement. Candidate remedies for the spec to test include:
 - trimmed or interquartile statistics;
 - repeating the comparison and flagging only the rows that fail consistently.
+
+New observation, not conclusion: `idiomatic` (about 1.4 s) has never been flagged, while much smaller jumps flag the short processes: 0.6 ms and 1.0 ms for `dag-agent --replay`, 5.7 ms and 13 ms for `minimal` (the runs above that list both medians). This fits interference of a roughly absolute size, which a relative-only limit penalises for short processes. An "X % or Y ms, whichever is larger" criterion is a candidate for the spec to test.
