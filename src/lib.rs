@@ -71,6 +71,7 @@
 
 pub mod config;
 pub mod engine;
+mod hash;
 pub mod nodes;
 pub mod replay;
 pub mod state;

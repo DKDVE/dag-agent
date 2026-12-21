@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 
 use crate::config::NodeSpec;
 use crate::engine::{NodeError, NodeExecutor, NodeResponse, ServedBy};
+use crate::hash::{hex, sha256_hex};
 use crate::nodes::format_inputs;
 use crate::state::RunContext;
 
@@ -541,16 +542,6 @@ fn ends_mid_line(file: &mut File) -> std::io::Result<bool> {
     let mut last = [0u8; 1];
     file.read_exact(&mut last)?;
     Ok(last[0] != b'\n')
-}
-
-/// Returns the SHA-256 of `text` in lowercase hexadecimal.
-fn sha256_hex(text: &str) -> String {
-    hex(&Sha256::digest(text))
-}
-
-/// Returns `bytes` in lowercase hexadecimal.
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Puts a [`ResponseCache`] in front of another executor.
