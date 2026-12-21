@@ -39,6 +39,16 @@ ratatui = { version = "0.30", optional = true }
 crossterm = { version = "0.29", optional = true }
 ascii-dag = { version = "0.8", optional = true }
 similar = "2.7"
+# WebAssembly sandbox for tools, only with the `wasm-tools` feature. 48 is a
+# long-term release: security fixes for 24 months (spec 07, P2).
+wasmtime = { version = "48.0", optional = true, default-features = false, features = [
+    "std",
+    "runtime",
+    "cranelift",
+    "component-model",
+    "parallel-compilation",
+] }
+wasmtime-wasi = { version = "48.0", optional = true, default-features = false, features = ["p2"] }
 # Both already built for rig-core; direct use adds no crate.
 fastrand = "2.5"
 httpdate = "1.0"
@@ -57,6 +67,8 @@ tempfile = "3.27"
 default = ["tui"]
 # The interactive terminal UI (`--ui`).
 tui = ["dep:ratatui", "dep:crossterm", "dep:ascii-dag"]
+# WebAssembly tools that nodes can call, in a sandbox (experimental).
+wasm-tools = ["dep:wasmtime", "dep:wasmtime-wasi"]
 
 [[bench]]
 name = "core"
