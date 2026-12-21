@@ -350,7 +350,8 @@ impl Planner {
     /// Returns [`ConfigError::Empty`] if there are no nodes,
     /// [`ConfigError::TooManyNodes`] if there are more than 7,
     /// [`ConfigError::GeneratedProvider`] if it sets `[provider]` or
-    /// `[providers.<name>]`, or any error
+    /// `[providers.<name>]`, [`ConfigError::GeneratedTool`] if it gives a
+    /// node a tool, or any error
     /// of [`Dag::from_toml`] other than [`ConfigError::Io`].
     pub fn validate(toml_str: &str) -> Result<Dag, ConfigError> {
         let dag = Dag::parse(toml_str, Path::new(GENERATED_PATH))?;
@@ -366,6 +367,8 @@ impl Planner {
                 section: "[providers.<name>]",
             });
         }
+        // Nor may it name a module to run or grant itself folders.
+        check_tools(&dag, None)?;
         check_size(&dag)?;
         Ok(dag)
     }
@@ -385,11 +388,29 @@ fn check_size(dag: &Dag) -> Result<(), ConfigError> {
     Ok(())
 }
 
+/// Rejects the first tool that is not identical to one the node of the same
+/// ID has in `original`; every tool if there is no original.
+fn check_tools(dag: &Dag, original: Option<&Dag>) -> Result<(), ConfigError> {
+    for node in &dag.nodes {
+        let known = original
+            .and_then(|dag| dag.nodes.iter().find(|before| before.id == node.id))
+            .map_or(&[][..], |before| &before.agent.tools);
+        if let Some(tool) = node.agent.tools.iter().find(|&tool| !known.contains(tool)) {
+            return Err(ConfigError::GeneratedTool {
+                node: node.id.clone(),
+                tool: tool.name.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Validates a refinement's answer against the file it refines.
 ///
 /// The answer may not set provider settings. The input's are copied in
 /// before the usual checks, so a node's `providers` or `model_overrides`
-/// naming a provider the input does not define is rejected.
+/// naming a provider the input does not define is rejected. Nor may it add
+/// or change a tool ([`check_tools`]).
 fn validate_refinement(answer: &str, input: &RefineInput) -> Result<Dag, ConfigError> {
     let mut dag: Dag = toml::from_str(answer).map_err(|source| ConfigError::Parse {
         path: GENERATED_PATH.into(),
@@ -414,6 +435,7 @@ fn validate_refinement(answer: &str, input: &RefineInput) -> Result<Dag, ConfigE
     dag.providers = original.providers.clone();
     dag.default_provider = original.default_provider.clone();
     dag.validate()?;
+    check_tools(&dag, Some(original))?;
     check_size(&dag)?;
     Ok(dag)
 }

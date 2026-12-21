@@ -15,8 +15,9 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::config::NodeSpec;
-use crate::engine::{NodeError, NodeExecutor, NodeResponse, ServedBy};
+use crate::config::{NodeSpec, ToolSpec};
+use crate::engine::{NodeError, NodeExecutor, NodeResponse, ServedBy, ToolCall};
+use crate::hash::{hex, sha256_hex};
 use crate::nodes::format_inputs;
 use crate::state::RunContext;
 
@@ -61,6 +62,14 @@ pub struct CacheEntry {
     /// 03 and for responses no provider served.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub served_by: Option<ServedBy>,
+    /// Hash of everything the node's tools add to its key (their `.wasm`
+    /// files, declarations and granted folders), so that `--diff` can name
+    /// them. `None` for a node without tools.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools_hash: Option<String>,
+    /// The tool calls behind the response, in order; never read by a lookup.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCall>,
 }
 
 /// The parts of a cache key other than the node ID, as recorded in a line.
@@ -96,6 +105,9 @@ pub struct CacheKey {
     pub components: KeyComponents,
     /// For each input node ID, the hex-encoded SHA-256 of its response.
     pub upstream: BTreeMap<String, String>,
+    /// Hash of everything the node's tools add to the key; `None` for a node
+    /// without tools.
+    pub tools_hash: Option<String>,
 }
 
 /// Only the version of a line, so it can be read when nothing else can.
@@ -250,13 +262,16 @@ impl ResponseCache {
     /// with the parts recorded next to it in the cache file.
     ///
     /// The key is [`key`](Self::key) of the node ID, its formatted inputs, its
-    /// model, preamble and `max_tokens`, and the run's document. Every
-    /// executor that reads or writes the cache builds its keys here.
+    /// model, preamble and `max_tokens`, and the run's document. For a node
+    /// with tools it is the hex-encoded SHA-256 of that key, `|tools|` and
+    /// [`CacheKey::tools_hash`]. Every executor that reads or writes the cache
+    /// builds its keys here.
     ///
     /// # Errors
     ///
     /// Returns [`NodeError::ValidationError`] if one of the node's inputs is
-    /// missing from `inputs`.
+    /// missing from `inputs`, or the node has tools whose files were not read
+    /// ([`Dag::load_tools`](crate::config::Dag::load_tools)).
     pub fn key_for(
         spec: &NodeSpec,
         inputs: &HashMap<String, String>,
@@ -272,6 +287,11 @@ impl ResponseCache {
             spec.budget.max_tokens,
             document,
         );
+        let tools_hash = tools_hash(&spec.agent.tools)?;
+        let key = match &tools_hash {
+            Some(tools) => sha256_hex(format!("{key}|tools|{tools}")),
+            None => key,
+        };
         let upstream = spec
             .inputs
             .iter()
@@ -288,6 +308,7 @@ impl ResponseCache {
                 max_tokens: spec.budget.max_tokens,
             },
             upstream,
+            tools_hash,
         })
     }
 
@@ -447,8 +468,9 @@ impl ResponseCache {
     /// the new line starts with a newline, so the fragment stays a malformed
     /// line of its own and the new line can be read.
     ///
-    /// The node ID, the key's parts, the upstream hashes and who served the
-    /// response, if anyone, are recorded in the line for readers of the file;
+    /// The node ID, the key's parts, the upstream hashes, who served the
+    /// response, if anyone, and the tool calls behind it are recorded in the
+    /// line for readers of the file;
     /// lookups only use the key itself.
     ///
     /// # Errors
@@ -463,6 +485,7 @@ impl ResponseCache {
             node_id,
             components,
             upstream,
+            tools_hash,
         } = key;
         let index_key = IndexKey::of(&key);
         let mut line = serde_json::to_vec(&CacheEntry {
@@ -474,6 +497,8 @@ impl ResponseCache {
             components: Some(components),
             upstream: Some(upstream),
             served_by: response.served_by.clone(),
+            tools_hash,
+            tool_calls: response.tool_calls.clone(),
         })?;
         line.push(b'\n');
         // Length of the line without its newline, and without the newline
@@ -521,6 +546,39 @@ impl ResponseCache {
     }
 }
 
+/// Returns the hash of everything `tools` add to their node's key, or `None`
+/// if there are none: for each tool, in declared order, its name and
+/// description, the hash of its `.wasm` file, its limits, and the path and
+/// content hash of each granted folder.
+///
+/// Every field is preceded by its length, so no two declarations are encoded
+/// alike.
+fn tools_hash(tools: &[ToolSpec]) -> Result<Option<String>, NodeError> {
+    if tools.is_empty() {
+        return Ok(None);
+    }
+    let mut hasher = Sha256::new().chain_update("dag-agent-tools-v1");
+    let mut field = |bytes: &[u8]| {
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    };
+    for tool in tools {
+        let loaded = tool.loaded().map_err(NodeError::ValidationError)?;
+        field(tool.name.as_bytes());
+        field(tool.description.as_bytes());
+        field(loaded.module_hash.as_bytes());
+        field(&tool.limits.fuel.to_le_bytes());
+        field(&tool.limits.memory_mib.to_le_bytes());
+        field(&tool.limits.timeout_ms.to_le_bytes());
+        field(&(loaded.folders.len() as u64).to_le_bytes());
+        for folder in &loaded.folders {
+            field(folder.path.as_bytes());
+            field(folder.hash.as_bytes());
+        }
+    }
+    Ok(Some(hex(&hasher.finalize())))
+}
+
 /// Locks the state of a run; a poisoned lock is reported as an I/O error.
 fn lock_state(run: &RunState) -> Result<MutexGuard<'_, State>, ReplayError> {
     run.state
@@ -541,16 +599,6 @@ fn ends_mid_line(file: &mut File) -> std::io::Result<bool> {
     let mut last = [0u8; 1];
     file.read_exact(&mut last)?;
     Ok(last[0] != b'\n')
-}
-
-/// Returns the SHA-256 of `text` in lowercase hexadecimal.
-fn sha256_hex(text: &str) -> String {
-    hex(&Sha256::digest(text))
-}
-
-/// Returns `bytes` in lowercase hexadecimal.
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Puts a [`ResponseCache`] in front of another executor.
@@ -614,6 +662,7 @@ mod tests {
                 max_tokens: 1,
             },
             upstream: BTreeMap::new(),
+            tools_hash: None,
         }
     }
 
@@ -694,6 +743,35 @@ mod tests {
         assert_eq!(entry.node_id, "node");
         assert_eq!(entry.components, Some(components));
         assert_eq!(entry.upstream, Some(BTreeMap::new()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn put_records_tool_use() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::engine::ToolResult;
+        let (_dir, cache) = temp_cache()?;
+        let calls = vec![
+            ToolCall::new("add", "1 2", ToolResult::Ok("3".into())),
+            ToolCall::new("add", "x", ToolResult::Err("x: not a number".into())),
+        ];
+        let mut key = test_key("key");
+        key.tools_hash = Some("t".into());
+        let response = NodeResponse::new("three").with_tool_calls(calls.clone());
+        cache.put(key, &response).await?;
+        let line = std::fs::read(&cache.path)?;
+        let json: serde_json::Value = serde_json::from_slice(&line)?;
+        assert_eq!(json["version"], 1);
+        assert_eq!(json["tools_hash"], "t");
+        assert_eq!(
+            json["tool_calls"],
+            serde_json::json!([
+                {"name": "add", "input": "1 2", "result": {"ok": "3"}},
+                {"name": "add", "input": "x", "result": {"err": "x: not a number"}},
+            ])
+        );
+        assert_eq!(CacheEntry::from_json_line(&line)?.tool_calls, calls);
+        // Only the response comes back on a hit.
+        assert_eq!(cache.get("key").await?.as_deref(), Some("three"));
         Ok(())
     }
 

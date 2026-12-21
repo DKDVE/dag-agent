@@ -70,6 +70,9 @@ pub struct NodeResponse {
     /// The provider and model that served a live LLM call; `None` when no
     /// provider was called, e.g. for a cache hit or a mock.
     pub served_by: Option<ServedBy>,
+    /// The tool calls behind the output, in order; empty for a node without
+    /// tools, a cache hit or a mock.
+    pub tool_calls: Vec<ToolCall>,
 }
 
 impl NodeResponse {
@@ -78,6 +81,7 @@ impl NodeResponse {
         Self {
             output: output.into(),
             served_by: None,
+            tool_calls: Vec::new(),
         }
     }
 
@@ -86,7 +90,14 @@ impl NodeResponse {
         Self {
             output: output.into(),
             served_by: Some(served_by),
+            tool_calls: Vec::new(),
         }
+    }
+
+    /// The same response, made with these tool calls.
+    pub fn with_tool_calls(mut self, tool_calls: Vec<ToolCall>) -> Self {
+        self.tool_calls = tool_calls;
+        self
     }
 }
 
@@ -126,6 +137,40 @@ impl ServedBy {
             fallback,
         }
     }
+}
+
+/// One tool call of a node, recorded in the cache next to its response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ToolCall {
+    /// Name of the tool.
+    pub name: String,
+    /// What the model passed to it.
+    pub input: String,
+    /// What the model got back.
+    pub result: ToolResult,
+}
+
+impl ToolCall {
+    /// Records that the tool `name` was called with `input` and gave `result`.
+    pub fn new(name: impl Into<String>, input: impl Into<String>, result: ToolResult) -> Self {
+        Self {
+            name: name.into(),
+            input: input.into(),
+            result,
+        }
+    }
+}
+
+/// The result of a tool call the model could go on from. In a cache line,
+/// `{"ok": "…"}` or `{"err": "…"}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolResult {
+    /// The tool's output.
+    Ok(String),
+    /// The tool's error text, or why its arguments were refused.
+    Err(String),
 }
 
 /// The output of one completed node.

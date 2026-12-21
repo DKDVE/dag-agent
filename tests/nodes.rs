@@ -128,21 +128,20 @@ async fn rig_rejects_unsupported_provider() {
 }
 
 #[tokio::test]
-async fn rig_rejects_tools_without_implementation() {
+async fn rig_rejects_tools_that_were_not_loaded() {
     let mut spec = node("openai:auto");
-    spec.agent.tools.push(ToolSpec {
-        name: "search".into(),
-        description: "Search the web".into(),
-    });
+    spec.agent
+        .tools
+        .push(ToolSpec::new("search", "Search a list", "search.wasm"));
+    let expected = if cfg!(feature = "wasm-tools") {
+        "the files of tool `search` were not read; call `Dag::load_tools` first"
+    } else {
+        "tool `search` needs the `wasm-tools` feature; rebuild with `--features wasm-tools`"
+    };
     let result = RigNodeExecutor::new()
         .execute(&spec, &HashMap::new(), &RunContext::default())
         .await;
-    assert_eq!(
-        result,
-        Err(NodeError::ValidationError(
-            "tool `search` has no implementation".into()
-        ))
-    );
+    assert_eq!(result, Err(NodeError::ValidationError(expected.into())));
 }
 
 #[tokio::test]

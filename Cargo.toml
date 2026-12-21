@@ -39,6 +39,19 @@ ratatui = { version = "0.30", optional = true }
 crossterm = { version = "0.29", optional = true }
 ascii-dag = { version = "0.8", optional = true }
 similar = "2.7"
+# WebAssembly sandbox for tools, only with the `wasm-tools` feature. 48 is a
+# long-term release: security fixes for 24 months (spec 07, P2).
+wasmtime = { version = "48.0", optional = true, default-features = false, features = [
+    "std",
+    "runtime",
+    "cranelift",
+    "component-model",
+    "parallel-compilation",
+] }
+wasmtime-wasi = { version = "48.0", optional = true, default-features = false, features = ["p2"] }
+# Already built for wasmtime-wasi, which does not re-export the linker function
+# of `wasi:io/error`; direct use adds no crate.
+wasmtime-wasi-io = { version = "48.0", optional = true, default-features = false }
 # Both already built for rig-core; direct use adds no crate.
 fastrand = "2.5"
 httpdate = "1.0"
@@ -57,10 +70,17 @@ tempfile = "3.27"
 default = ["tui"]
 # The interactive terminal UI (`--ui`).
 tui = ["dep:ratatui", "dep:crossterm", "dep:ascii-dag"]
+# WebAssembly tools that nodes can call, in a sandbox (experimental).
+wasm-tools = ["dep:wasmtime", "dep:wasmtime-wasi", "dep:wasmtime-wasi-io"]
 
 [[bench]]
 name = "core"
 harness = false
+
+[[bench]]
+name = "wasm_tool_call"
+harness = false
+required-features = ["wasm-tools"]
 
 # Size-optimised release build (spec 05, Decision 05.7). The panic strategy
 # stays the default unwind: a panic in a spawned task must stay a `JoinError`

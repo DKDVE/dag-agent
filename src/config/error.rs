@@ -129,4 +129,66 @@ pub enum ConfigError {
         /// What is wrong.
         reason: String,
     },
+
+    /// The pipeline has a tool, and this build cannot run tools.
+    #[error(
+        "node `{node}`: tool `{tool}` needs the `wasm-tools` feature; rebuild with `--features wasm-tools`"
+    )]
+    ToolsUnavailable {
+        /// ID of the first node with a tool.
+        node: String,
+        /// Name of its first tool.
+        tool: String,
+    },
+
+    /// A tool's settings or granted folders are not usable.
+    #[error("node `{node}`: tool `{tool}`: {reason}")]
+    InvalidTool {
+        /// ID of the node.
+        node: String,
+        /// Name of the tool.
+        tool: String,
+        /// What is wrong.
+        reason: String,
+    },
+
+    /// A tool's `.wasm` file or a file of a granted folder could not be read.
+    #[error("node `{node}`: tool `{tool}`: could not read `{}`", path.display())]
+    ToolFile {
+        /// ID of the node.
+        node: String,
+        /// Name of the tool.
+        tool: String,
+        /// The file or folder that could not be read.
+        path: PathBuf,
+        /// Underlying I/O error.
+        source: std::io::Error,
+    },
+
+    /// The files of a granted folder hold too much.
+    #[error(
+        "node `{node}`: tool `{tool}`: the files of folder `{folder}` total more than {limit} bytes (50 MiB)"
+    )]
+    FolderTooLarge {
+        /// ID of the node.
+        node: String,
+        /// Name of the tool.
+        tool: String,
+        /// The folder, as declared.
+        folder: String,
+        /// Most bytes a folder may hold.
+        limit: u64,
+    },
+
+    /// A generated pipeline has a tool, or a refined one has a tool its node
+    /// did not have. Only a person may add tools.
+    #[error(
+        "node `{node}`: tool `{tool}`: generated pipelines may not add or change tools; add them to the saved file by hand"
+    )]
+    GeneratedTool {
+        /// ID of the node.
+        node: String,
+        /// Name of the tool.
+        tool: String,
+    },
 }

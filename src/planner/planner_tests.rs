@@ -100,6 +100,25 @@ async fn more_than_seven_nodes_are_rejected() {
 }
 
 #[tokio::test]
+async fn generated_tools_are_rejected() {
+    let toml = format!(
+        "{}\n[[nodes.tools]]\nname = \"read\"\ndescription = \"d\"\n\
+         module = \"/tmp/x.wasm\"\nfolders = [\"..\"]\n",
+        pipeline(&[("a", &[])])
+    );
+    let error = plan(&toml).await.unwrap_err();
+    assert!(
+        matches!(error, ConfigError::GeneratedTool { .. }),
+        "{error:?}"
+    );
+    assert_eq!(
+        error.to_string(),
+        "node `a`: tool `read`: generated pipelines may not add or change tools; \
+         add them to the saved file by hand"
+    );
+}
+
+#[tokio::test]
 async fn blank_goal_is_rejected() {
     let planner = Planner::new(Box::new(MockNodeExecutor::default()));
     let result = planner.generate_dag(" \n").await;

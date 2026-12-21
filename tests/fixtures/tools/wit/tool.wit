@@ -1,0 +1,5 @@
+package dag-agent:tool@0.1.0;
+
+world tool {
+  export run: func(input: string) -> result<string, string>;
+}

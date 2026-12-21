@@ -45,6 +45,48 @@ jobs:
           grep -qE '(ratatui|crossterm|ascii-dag) v' tree.txt || rc=$?
           test "$rc" -eq 1
 
+  # Tools in the WASM sandbox (spec 07), the only job that compiles wasmtime.
+  wasm-tools:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: "1.97.1"
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # The default build has no WebAssembly runtime, the feature adds it (AC1).
+      # The first grep passes only on its "no match" exit code 1 (Decision 05.12).
+      - run: |
+          set -euo pipefail
+          cargo tree --locked -e normal > default.txt
+          rc=0
+          grep -q wasmtime default.txt || rc=$?
+          test "$rc" -eq 1
+          cargo tree --locked -e normal --features wasm-tools > tools.txt
+          grep -q wasmtime tools.txt
+      - run: cargo clippy --locked --features wasm-tools --all-targets -- -D warnings
+      # Two tests compare a tool's run time with the clock (AC4), so they run
+      # one at a time, after the others, which would slow them down. A renamed
+      # test is no longer skipped and runs with the others.
+      - run: |
+          set -euo pipefail
+          timed=(runaway_tool_is_stopped wall_clock_limit_is_enforced)
+          cargo test --locked --features wasm-tools --quiet -- "${timed[@]/#/--skip=}"
+          cargo test --locked --features wasm-tools --quiet --test wasm_tools -- --test-threads=1 "${timed[@]}"
+      # AC7 on the reference runner: report only, like every benchmark here. A
+      # person compares the medians with 5 ms (warm) and 150 ms (cold). Above
+      # 150 ms, do not raise the limit or re-run until it passes: report the
+      # numbers (Decision 07.16).
+      - run: |
+          set -euo pipefail
+          cargo bench --locked --features wasm-tools --bench wasm_tool_call
+          echo "WASM tool call (spec 07, AC7) on $(nproc) cores:" >> "$GITHUB_STEP_SUMMARY"
+          for case in warm cold; do
+            jq -r --arg case "$case" '"- \($case): median \(.median.point_estimate / 1e6) ms"' \
+              "target/criterion/wasm_tool_call/$case/new/estimates.json" >> "$GITHUB_STEP_SUMMARY"
+          done
+
   # The only job that compiles the release profile (Decision 05.6).
   release:
     runs-on: ubuntu-latest

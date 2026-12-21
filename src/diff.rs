@@ -108,7 +108,7 @@ pub(crate) fn write_diff(writer: &mut impl Write, old: &Run, new: &Run) -> io::R
             differs = true;
             continue;
         };
-        if before.key != after.key {
+        if before.key != after.key || before.tools_hash != after.tools_hash {
             match reasons(before, after) {
                 None => writeln!(writer, "~ changed: {}", before.node_id)?,
                 Some(reasons) if reasons.is_empty() => {
@@ -137,7 +137,7 @@ pub(crate) fn write_diff(writer: &mut impl Write, old: &Run, new: &Run) -> io::R
     Ok(differs)
 }
 
-/// Returns why a node's key changed, in a fixed order, or `None` if either
+/// Returns why a node's key or tools changed, in a fixed order, or `None` if either
 /// entry has no recorded components to compare (a version 0 line, or a
 /// version 1 line not written by dag-agent). An empty list means every
 /// recorded component matches, so the reason is unknown.
@@ -164,6 +164,11 @@ fn reasons(before: &CacheEntry, after: &CacheEntry) -> Option<Vec<String>> {
     }
     if old.document_hash != new.document_hash {
         reasons.push("document changed".to_owned());
+    }
+    // Compared in every build, with or without the `wasm-tools` feature
+    // (spec 07, Decision 07.14).
+    if before.tools_hash != after.tools_hash {
+        reasons.push("tools changed".to_owned());
     }
     Some(reasons)
 }
