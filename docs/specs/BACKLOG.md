@@ -116,4 +116,6 @@ New observation, not conclusion: this pattern fits intermittent interference on 
 - trimmed or interquartile statistics;
 - repeating the comparison and flagging only the rows that fail consistently.
 
-New observation, not conclusion: `idiomatic` (about 1.4 s) has never been flagged, while much smaller jumps flag the short processes: 0.6 ms and 1.0 ms for `dag-agent --replay`, 5.7 ms and 13 ms for `minimal` (the runs above that list both medians). This fits interference of a roughly absolute size, which a relative-only limit penalises for short processes. An "X % or Y ms, whichever is larger" criterion is a candidate for the spec to test.
+New observation, not conclusion: `idiomatic` (about 1.4 s; source: CI job summaries, e.g. 1,401 ms in run 50723807229) has never been flagged, while much smaller jumps flag the short processes: 0.6 ms and 1.0 ms for `dag-agent --replay`, 5.7 ms and 13 ms for `minimal` (the runs above that list both medians). This fits interference of a roughly absolute size, which a relative-only limit penalises for short processes. An "X % or Y ms, whichever is larger" criterion is a candidate for the spec to test.
+
+New observation, not conclusion: those four jumps grow with process length (about 1 ms or less on a process of about 3 ms, 6-13 ms on one of about 40 ms), which fits neither a purely relative nor a purely absolute limit. A single Y large enough to excuse 13 ms would hide a fourfold slowdown in `dag-agent --replay` (about 3 ms), so any absolute allowance may need to differ per row.
