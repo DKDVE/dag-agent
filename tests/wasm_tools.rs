@@ -723,37 +723,6 @@ mod with_feature {
         assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
     }
 
-    /// Calls that are stopped at about the same moment do not make each other
-    /// miss the stop.
-    #[tokio::test]
-    async fn calls_stopped_together_all_stop() {
-        let limits = format!("limits = {{ fuel = {ENDLESS_FUEL}, timeout_ms = 60000 }}");
-        let dir = probe_project(&limits);
-        probe_ok(dir.path(), "echo").await;
-        let tool = Arc::new(tool_of(dir.path()));
-        let elapsed = tokio::task::spawn_blocking(move || {
-            let runtime = tokio::runtime::Runtime::new().unwrap();
-            runtime.block_on(async {
-                for _ in 0..20 {
-                    let calls: Vec<_> = (0..8)
-                        .map(|_| {
-                            let tool = Arc::clone(&tool);
-                            tokio::spawn(async move { TOOLS.call(&tool, "loop").await })
-                        })
-                        .collect();
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                    calls.iter().for_each(|call| call.abort());
-                }
-            });
-            let cancelled = Instant::now();
-            drop(runtime);
-            cancelled.elapsed()
-        })
-        .await
-        .unwrap();
-        assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
-    }
-
     #[tokio::test]
     async fn runaway_tool_is_stopped() {
         let dir = probe_project("");

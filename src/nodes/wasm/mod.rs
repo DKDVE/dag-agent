@@ -233,6 +233,8 @@ impl Call {
             if flag.load(Ordering::SeqCst) {
                 Err(Stop::Time.into())
             } else {
+                #[cfg(test)]
+                tests::pause_after_flag_check();
                 Ok(UpdateDeadline::Continue(1))
             }
         });
@@ -339,4 +341,71 @@ fn call_error(tool: &ToolSpec, error: &wasmtime::Error) -> NodeError {
 /// The error of a node whose tool broke for the reason `cause`.
 fn failed(tool: &ToolSpec, cause: impl fmt::Display) -> NodeError {
     NodeError::ValidationError(format!("tool `{}` failed: {cause}", tool.name))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+    use crate::config::Dag;
+
+    /// Makes every call pause between checking its flag and setting its next
+    /// deadline, the moment at which it could miss its stop.
+    static PAUSE: AtomicBool = AtomicBool::new(false);
+
+    pub(super) fn pause_after_flag_check() {
+        if PAUSE.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Each stop interrupts the other calls too. One that is checking its own
+    /// flag just then must still see its own stop, which comes right after.
+    #[tokio::test]
+    async fn calls_stopped_together_all_stop() {
+        const LIMIT: Duration = Duration::from_secs(10);
+        let toml = r#"
+            [[nodes]]
+            id = "a"
+            model = "openai:auto"
+            preamble = "p"
+            [[nodes.tools]]
+            name = "probe"
+            description = "d"
+            module = "probe.wasm"
+            limits = { fuel = 1_000_000_000_000_000, timeout_ms = 60000 }
+        "#;
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tools");
+        let mut dag = Dag::parse(toml, Path::new("p.toml")).unwrap();
+        dag.load_tools(&fixtures).unwrap();
+        let tool = Arc::new(dag.nodes.remove(0).agent.tools.remove(0));
+        let tools = WasmTools::new();
+        tools.call(&tool, "echo").await.unwrap();
+
+        PAUSE.store(true, Ordering::SeqCst);
+        let elapsed = tokio::task::spawn_blocking(move || {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            runtime.block_on(async {
+                for _ in 0..5 {
+                    let calls: Vec<_> = (0..8)
+                        .map(|_| {
+                            let (tools, tool) = (tools.clone(), Arc::clone(&tool));
+                            tokio::spawn(async move { tools.call(&tool, "loop").await })
+                        })
+                        .collect();
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    calls.iter().for_each(|call| call.abort());
+                }
+            });
+            // Waits for the threads running the calls, but not for ever.
+            let cancelled = Instant::now();
+            runtime.shutdown_timeout(LIMIT);
+            cancelled.elapsed()
+        })
+        .await
+        .unwrap();
+        PAUSE.store(false, Ordering::SeqCst);
+        assert!(elapsed < LIMIT, "a stopped call was still running");
+    }
 }
