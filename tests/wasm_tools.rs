@@ -687,36 +687,70 @@ mod with_feature {
         assert_eq!(server.count(), 0);
     }
 
-    /// A runtime can only shut down once the thread running the tool has
-    /// ended, and the tool's own limits would let it run for a minute.
+    /// A runtime can only shut down once the threads running tools have ended,
+    /// and the tool's own limits would let it run for a minute.
     #[tokio::test]
     async fn cancelled_node_stops_its_tool() {
         let limits = format!("limits = {{ fuel = {ENDLESS_FUEL}, timeout_ms = 60000 }}");
         let dir = probe_project(&limits);
-        let toml = fs::read_to_string(dir.path().join("p.toml")).unwrap();
-        let toml = toml.replace(
-            "\n\n[[nodes.tools]]",
-            "\nbudget = { timeout_ms = 500 }\n\n[[nodes.tools]]",
-        );
-        fs::write(dir.path().join("p.toml"), toml).unwrap();
-        // Compiled first, so the node's time goes to the call.
-        probe_ok(dir.path(), "echo").await;
-
         let elapsed = tokio::task::spawn_blocking(move || {
             let runtime = tokio::runtime::Runtime::new().unwrap();
-            let started = Instant::now();
+            let tools = WasmTools::new();
             runtime.block_on(async {
                 let server = MockServer::start(vec![Reply::tools("probe", &["loop"])]).await;
-                let result = run_node(dir.path(), &server).await;
-                assert!(matches!(result, Err(NodeError::Timeout(_))), "{result:?}");
+                let dag = Dag::from_toml(dir.path().join("p.toml")).unwrap();
+                let executor = executor(&server, tools.clone());
+                let (inputs, context) = (HashMap::new(), RunContext::default());
+                let node = executor.execute(&dag.nodes[0], &inputs, &context);
+                // Cancels the node once its tool is running.
+                tokio::select! {
+                    result = node => panic!("the node ended: {result:?}"),
+                    () = async {
+                        while tools.calls() == 0 {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    } => {}
+                }
                 assert_eq!(server.count(), 1);
             });
+            let cancelled = Instant::now();
             drop(runtime);
-            started.elapsed()
+            cancelled.elapsed()
         })
         .await
         .unwrap();
-        assert!(elapsed >= Duration::from_millis(500), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
+    }
+
+    /// Calls that are stopped at about the same moment do not make each other
+    /// miss the stop.
+    #[tokio::test]
+    async fn calls_stopped_together_all_stop() {
+        let limits = format!("limits = {{ fuel = {ENDLESS_FUEL}, timeout_ms = 60000 }}");
+        let dir = probe_project(&limits);
+        probe_ok(dir.path(), "echo").await;
+        let tool = Arc::new(tool_of(dir.path()));
+        let elapsed = tokio::task::spawn_blocking(move || {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            runtime.block_on(async {
+                for _ in 0..20 {
+                    let calls: Vec<_> = (0..8)
+                        .map(|_| {
+                            let tool = Arc::clone(&tool);
+                            tokio::spawn(async move { TOOLS.call(&tool, "loop").await })
+                        })
+                        .collect();
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    calls.iter().for_each(|call| call.abort());
+                }
+            });
+            let cancelled = Instant::now();
+            drop(runtime);
+            cancelled.elapsed()
+        })
+        .await
+        .unwrap();
         assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
     }
 

@@ -185,8 +185,23 @@ struct StopOnDrop {
 impl Drop for StopOnDrop {
     fn drop(&mut self) {
         self.flag.store(true, Ordering::SeqCst);
+        // The call holds the flag until it ends.
+        if Arc::strong_count(&self.flag) == 1 {
+            return;
+        }
         // Every running call now checks its own flag; the others go on.
         self.engine.increment_epoch();
+        // A call that was checking its flag at this moment, because another
+        // call was stopped, may have missed both the flag and the new epoch.
+        // So this repeats until the call has ended. If no thread can be
+        // started, the call's fuel limit still ends it.
+        let (engine, flag) = (self.engine.clone(), Arc::clone(&self.flag));
+        let _ = std::thread::Builder::new().spawn(move || {
+            while Arc::strong_count(&flag) > 1 {
+                std::thread::sleep(Duration::from_millis(10));
+                engine.increment_epoch();
+            }
+        });
     }
 }
 
