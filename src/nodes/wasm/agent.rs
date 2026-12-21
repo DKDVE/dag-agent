@@ -1,5 +1,6 @@
 //! Connects a node's tools to rig's agent loop (spec 07, Design 6).
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use rig::agent::{AgentHook, HookContext, OutcomeAction, OutcomeEvent};
@@ -31,12 +32,18 @@ impl Toolbox {
     ///
     /// # Errors
     ///
-    /// Any error of [`WasmTools::prepare`].
+    /// Any error of [`WasmTools::prepare`], and
+    /// [`NodeError::ValidationError`] for a name rig does not accept.
     pub(in crate::nodes) async fn new(
         runner: &WasmTools,
         tools: &[ToolSpec],
         max_calls: u32,
     ) -> Result<Self, NodeError> {
+        for tool in tools {
+            ToolName::new(&tool.name).map_err(|error| {
+                NodeError::ValidationError(format!("tool `{}`: {error}", tool.name))
+            })?;
+        }
         runner.prepare(tools).await?;
         Ok(Self {
             runner: runner.clone(),
@@ -66,7 +73,7 @@ impl Toolbox {
     }
 
     /// The tool at `index` as rig calls it; `None` if there is none or its
-    /// name is empty, which validation rejects.
+    /// name is not valid, which [`Toolbox::new`] rejects.
     fn dynamic_tool(&self, index: usize, log: &Arc<Log>) -> Option<DynamicTool> {
         let spec = self.tools.get(index)?;
         let name = ToolName::new(&spec.name).ok()?;
@@ -240,10 +247,13 @@ fn poisoned() -> NodeError {
 /// in the node's key, so an answer made from others is not stored under it.
 async fn check_unchanged(tools: Arc<[ToolSpec]>) -> Result<(), NodeError> {
     let changed = tokio::task::spawn_blocking(move || {
+        // Tools may share a folder, which is then read once.
+        let mut seen = HashSet::new();
         let folders = tools
             .iter()
             .filter_map(|tool| tool.loaded().ok())
-            .flat_map(|loaded| &loaded.folders);
+            .flat_map(|loaded| &loaded.folders)
+            .filter(|folder| seen.insert(&folder.host));
         // A folder that can no longer be read has changed too.
         let mut changed =
             folders.filter(|folder| !hash_folder(&folder.host).is_ok_and(|now| now == folder.hash));

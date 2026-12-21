@@ -37,6 +37,10 @@ pub(super) enum Stop {
     Denied(String),
 }
 
+/// How many files, folders and listings a call may have open at once. A fixed
+/// number, because the limit of the process differs between machines.
+const MAX_OPEN: usize = 256;
+
 /// The state of one tool call.
 pub(super) struct Host {
     ctx: WasiCtx,
@@ -54,12 +58,18 @@ impl Host {
         // By default there are no arguments, environment or folders, stdin is
         // closed and output is discarded.
         let mut ctx = WasiCtx::builder();
+        // A call has a thread of its own, so its file access needs no other.
+        ctx.allow_blocking_current_thread(true);
         for folder in folders {
             ctx.preopened_dir(&folder.host, &folder.path, FsPerms::ReadOnly)?;
         }
+        // A full table stops the call, so the tool never sees an error whose
+        // timing it could turn into a result.
+        let mut table = ResourceTable::new();
+        table.set_max_capacity(MAX_OPEN + folders.len());
         Ok(Self {
             ctx: ctx.build(),
-            table: ResourceTable::new(),
+            table,
             memory: MemoryLimit {
                 used: 0,
                 limit: u64::from(memory_mib) << 20,
@@ -226,7 +236,8 @@ fn deny(
                 "pollable" => ResourceType::host::<DynPollable>(),
                 "input-stream" => ResourceType::host::<DynInputStream>(),
                 "output-stream" => ResourceType::host::<DynOutputStream>(),
-                "error" => ResourceType::host::<IoError>(),
+                // `wasi:http` imports it under the second name.
+                "error" | "io-error" => ResourceType::host::<IoError>(),
                 _ => ResourceType::host::<Unreachable>(),
             };
             // No function returns one, so there is never one to drop.
@@ -543,5 +554,40 @@ impl HostDescriptor for FilesView<'_> {
         b: Resource<Descriptor>,
     ) -> wasmtime::Result<bool> {
         self.wasi.is_same_object(a, b)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use filesystem::preopens::Host as _;
+
+    use super::*;
+
+    #[test]
+    fn open_files_are_limited() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("f"), "x").unwrap();
+        let folder = LoadedFolder {
+            host: dir.path().to_path_buf(),
+            path: "data".into(),
+            hash: String::new(),
+        };
+        let mut host = Host::new(&[folder], 64).unwrap();
+        let (root, _) = host.filesystem().get_directories().unwrap().remove(0);
+        let mut open = || {
+            host.files().open_at(
+                Resource::new_borrow(root.rep()),
+                PathFlags::empty(),
+                "f".into(),
+                OpenFlags::empty(),
+                DescriptorFlags::READ,
+            )
+        };
+        for _ in 0..MAX_OPEN {
+            open().unwrap();
+        }
+        // Not an error code, which the tool could go on from.
+        let error = open().unwrap_err();
+        assert!(error.downcast_ref().is_none(), "{error:?}");
     }
 }
