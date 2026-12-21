@@ -55,17 +55,7 @@
 //! ```
 //!
 //! The planner (`dag-agent plan`) is part of the command-line tool, not of
-//! this library:
-//!
-//! ```compile_fail
-//! use dag_agent::planner;
-//! ```
-//!
-//! So is the terminal UI (`dag-agent --ui`):
-//!
-//! ```compile_fail
-//! use dag_agent::ui;
-//! ```
+//! this library. So is the terminal UI (`dag-agent --ui`).
 
 #![warn(missing_docs)]
 
@@ -75,3 +65,17 @@ mod hash;
 pub mod nodes;
 pub mod replay;
 pub mod state;
+
+/// These doctests guard spec 06, AC7: the planner and the terminal UI are not
+/// part of the library. They are here, in a module that only `cargo test --doc`
+/// compiles, so that the public documentation does not show them.
+///
+/// ```compile_fail
+/// use dag_agent::planner;
+/// ```
+///
+/// ```compile_fail
+/// use dag_agent::ui;
+/// ```
+#[cfg(doctest)]
+mod api_boundary {}
