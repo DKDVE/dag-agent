@@ -66,9 +66,14 @@ jobs:
           cargo tree --locked -e normal --features wasm-tools > tools.txt
           grep -q wasmtime tools.txt
       - run: cargo clippy --locked --features wasm-tools --all-targets -- -D warnings
-      # One test at a time: AC4 checks that a runaway tool runs out of fuel
-      # before its 2 s of wall-clock time, which other tests would slow down.
-      - run: cargo test --locked --features wasm-tools --quiet -- --test-threads=1
+      # Two tests compare a tool's run time with the clock (AC4), so they run
+      # one at a time, after the others, which would slow them down. A renamed
+      # test is no longer skipped and runs with the others.
+      - run: |
+          set -euo pipefail
+          timed=(runaway_tool_is_stopped wall_clock_limit_is_enforced)
+          cargo test --locked --features wasm-tools --quiet -- "${timed[@]/#/--skip=}"
+          cargo test --locked --features wasm-tools --quiet --test wasm_tools -- --test-threads=1 "${timed[@]}"
       # AC7 on the reference runner: report only, like every benchmark here. A
       # person compares the medians with 5 ms (warm) and 150 ms (cold). Above
       # 150 ms, do not raise the limit or re-run until it passes: report the
