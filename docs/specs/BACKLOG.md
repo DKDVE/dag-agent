@@ -99,7 +99,8 @@ What the code and CI show today:
   - item 00's first run: `minimal --replay` 14.1 %;
   - pull request #17 attempt 1: `dag-agent --validate` 10.4 %;
   - run 50651870053: `dag-agent --replay` 33.3 % (3.91 ms against 2.93 ms), while the `/bin/true` control moved 0.0 % and `dag-agent --validate` 1.8 %;
-  - run 50654278135 (<https://github.com/DKDVE/dag-agent/actions/runs/50654278135>): `dag-agent --replay` 22.9 % (2.51 ms against 3.08 ms) and `minimal --replay` 15.5 % (36.87 ms against 42.60 ms), while every `--validate` row stayed within 4.4 % and the control within 0.8 %.
+  - run 50654278135 (<https://github.com/DKDVE/dag-agent/actions/runs/50654278135>): `dag-agent --replay` 22.9 % (2.51 ms against 3.08 ms) and `minimal --replay` 15.5 % (36.87 ms against 42.60 ms), while every `--validate` row stayed within 4.4 % and the control within 0.8 %;
+  - run 50723807229 (<https://github.com/DKDVE/dag-agent/actions/runs/50723807229>): `minimal --validate` 29.4 % (45.85 ms against 59.30 ms), while every other row stayed within 4.9 % and the control within 1.3 %.
 - The check never fails the job (`bench/compare.py` stability form), but a flagged run cannot be used for reference numbers (item 00, Decision 00.12; item 00b, Design 1).
 - CI runs `compare.py` twice in the `release` job and compares the two JSON reports (`.github/workflows/dag-agent.yml:74-76`). The relative difference is |run 1 - run 2| / the smaller median, with a fixed 10 % limit.
 - The cache is copied with `shutil.copyfile` once per `compare.py` run (`bench/compare.py:290`), before the AC2 output check (`check_outputs`) and before any timed run, not before each timed replay. Timing order within one run is the control, then all three `--validate` measurements, then all three `--replay` measurements (`compare`, `MODES`), so `dag-agent --replay` is timed right after `idiomatic --validate`.
@@ -109,4 +110,12 @@ Hypotheses to test, not conclusions:
 1. Copying the cache, and the disk writeback that follows, disturbs the timed replays that come after it.
 2. A purely relative 10 % limit is fragile for processes that take a few milliseconds, where a 1 ms disturbance is already over 30 %.
 
-Observation, not conclusion: in the last two runs (50651870053 and 50654278135) only `--replay` rows were flagged, for both a Rust and a Python implementation. That suggests the cause lies in how replay is measured rather than in dag-agent's code. `minimal --replay` is not timed right after `idiomatic --validate` (the order within a mode is `dag-agent`, `minimal`, `idiomatic`; `commands` in `bench/compare.py`), so its flag weakens the explanation that the slow measurement before `dag-agent --replay` disturbs it.
+Observation, not conclusion (corrected 2026-12-21): run 50723807229 flags a `--validate` row, so the earlier observation that only `--replay` rows were flagged, made from runs 50651870053 and 50654278135, no longer holds. Across the runs above, flagged rows cover both modes and both a Rust and a Python implementation (`dag-agent` and `minimal`; no listed run flags `idiomatic`). The large jumps are isolated (for example 13 ms on a 46 ms process) while the rest of the same run stays stable. `minimal --replay` is not timed right after `idiomatic --validate` (the order within a mode is `dag-agent`, `minimal`, `idiomatic`; `commands` in `bench/compare.py`), so its flag weakens the explanation that the slow measurement before `dag-agent --replay` disturbs it.
+
+New observation, not conclusion: this pattern fits intermittent interference on the shared runner more than a cause in any one measurement. Candidate remedies for the spec to test include:
+- trimmed or interquartile statistics;
+- repeating the comparison and flagging only the rows that fail consistently.
+
+New observation, not conclusion: `idiomatic` (about 1.4 s; source: CI job summaries, e.g. 1,401 ms in run 50723807229) has never been flagged, while much smaller jumps flag the short processes: 0.6 ms and 1.0 ms for `dag-agent --replay`, 5.7 ms and 13 ms for `minimal` (the runs above that list both medians). This fits interference of a roughly absolute size, which a relative-only limit penalises for short processes. An "X % or Y ms, whichever is larger" criterion is a candidate for the spec to test.
+
+New observation, not conclusion: those four jumps grow with process length (about 1 ms or less on a process of about 3 ms, 6-13 ms on one of about 40 ms), which fits neither a purely relative nor a purely absolute limit. A single Y large enough to excuse 13 ms would hide a fourfold slowdown in `dag-agent --replay` (about 3 ms), so any absolute allowance may need to differ per row.
