@@ -77,6 +77,11 @@ wasm-tools = ["dep:wasmtime", "dep:wasmtime-wasi", "dep:wasmtime-wasi-io"]
 name = "core"
 harness = false
 
+[[bench]]
+name = "wasm_tool_call"
+harness = false
+required-features = ["wasm-tools"]
+
 # Size-optimised release build (spec 05, Decision 05.7). The panic strategy
 # stays the default unwind: a panic in a spawned task must stay a `JoinError`
 # (Decision 05.3).
