@@ -289,3 +289,31 @@ async fn blank_instruction_is_rejected() {
     );
     assert!(calls.is_empty());
 }
+
+/// A refinement keeps the tools a node had, and may drop them, but cannot
+/// add one, change one or move one to another node.
+#[tokio::test]
+async fn refinement_cannot_add_or_change_tools() {
+    let tool = |extra: &str| {
+        format!(
+            "\n[[nodes.tools]]\nname = \"add\"\ndescription = \"d\"\nmodule = \"add.wasm\"\n{extra}\n"
+        )
+    };
+    let (a, b) = (pipeline(&[("a", &[])]), pipeline(&[("b", &["a"])]));
+    let original = format!("{a}{}{b}", tool(""));
+    let input = RefineInput::from_text(original.clone(), std::path::Path::new("p.toml")).unwrap();
+    let check = |answer: &str| super::validate_refinement(answer, &input);
+
+    check(&original).unwrap();
+    check(&format!("{a}{b}")).unwrap();
+    for (what, answer) in [
+        ("changed", format!("{a}{}{b}", tool("folders = [\"..\"]"))),
+        ("moved", format!("{a}{b}{}", tool(""))),
+    ] {
+        let error = check(&answer).unwrap_err();
+        assert!(
+            matches!(error, ConfigError::GeneratedTool { .. }),
+            "{what}: {error:?}"
+        );
+    }
+}

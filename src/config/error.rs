@@ -183,7 +183,7 @@ pub enum ConfigError {
     /// A generated pipeline has a tool, or a refined one has a tool its node
     /// did not have. Only a person may add tools.
     #[error(
-        "node `{node}`: tool `{tool}` was added by the model; add tools to the saved file by hand"
+        "node `{node}`: tool `{tool}`: generated pipelines may not add or change tools; add them to the saved file by hand"
     )]
     GeneratedTool {
         /// ID of the node.
