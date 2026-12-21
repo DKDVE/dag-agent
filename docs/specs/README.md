@@ -44,5 +44,5 @@ Items are worked on in this order. The backlog, with evidence from the code, is 
 | 08 | Load the cache once (in-memory index) | [08-cache-in-memory-index.md](08-cache-in-memory-index.md) | Done |
 | 00b | README numbers (after 05) | [00-why-rust-benchmarks.md](00-why-rust-benchmarks.md) (AC5, second half; Decision 00.10) | Done |
 | 06 | `cargo publish` readiness | [06-cargo-publish-readiness.md](06-cargo-publish-readiness.md) | Done |
-| 07 | WASM sandbox for tools | [07-wasm-tool-sandbox.md](07-wasm-tool-sandbox.md) | Ready to merge |
+| 07 | WASM sandbox for tools | [07-wasm-tool-sandbox.md](07-wasm-tool-sandbox.md) | Done |
 | 09 | Stable replay timings in the benchmark | — | Not started |
