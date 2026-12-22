@@ -1,6 +1,6 @@
 # 09 — Stable replay timings in the benchmark
 
-**Status:** In review
+**Status:** Approved
 **Backlog item:** 09 (09b follows from its data, Decision 09.7) · **Depends on:** 00 (the comparison script and its stability check) — met: item 00 is `Done`
 
 ## What

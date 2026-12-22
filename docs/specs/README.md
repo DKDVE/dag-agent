@@ -45,6 +45,6 @@ Items are worked on in this order. The backlog, with evidence from the code, is 
 | 00b | README numbers (after 05) | [00-why-rust-benchmarks.md](00-why-rust-benchmarks.md) (AC5, second half; Decision 00.10) | Done |
 | 06 | `cargo publish` readiness | [06-cargo-publish-readiness.md](06-cargo-publish-readiness.md) | Done |
 | 07 | WASM sandbox for tools | [07-wasm-tool-sandbox.md](07-wasm-tool-sandbox.md) | Done |
-| 09 | Stable replay timings in the benchmark | [09-stable-replay-timings.md](09-stable-replay-timings.md) | In review |
+| 09 | Stable replay timings in the benchmark | [09-stable-replay-timings.md](09-stable-replay-timings.md) | Approved |
 | 09b | Stable replay timings: the fix | — | Not started |
 | 10 | Visible input truncation | — | Not started |
