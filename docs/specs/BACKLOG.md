@@ -102,7 +102,7 @@ What the code and CI show today:
   - run 50654278135 (<https://github.com/DKDVE/dag-agent/actions/runs/50654278135>): `dag-agent --replay` 22.9 % (2.51 ms against 3.08 ms) and `minimal --replay` 15.5 % (36.87 ms against 42.60 ms), while every `--validate` row stayed within 4.4 % and the control within 0.8 %;
   - run 50723807229 (<https://github.com/DKDVE/dag-agent/actions/runs/50723807229>): `minimal --validate` 29.4 % (45.85 ms against 59.30 ms), while every other row stayed within 4.9 % and the control within 1.3 %.
 - The check never fails the job (`bench/compare.py` stability form), but a flagged run cannot be used for reference numbers (item 00, Decision 00.12; item 00b, Design 1).
-- CI runs `compare.py` twice in the `release` job and compares the two JSON reports (`.github/workflows/dag-agent.yml:74-76`). The relative difference is |run 1 - run 2| / the smaller median, with a fixed 10 % limit.
+- CI runs `compare.py` twice in the `release` job and compares the two JSON reports (`.github/workflows/dag-agent.yml:137-139`). The relative difference is |run 1 - run 2| / the smaller median, with a fixed 10 % limit.
 - The cache is copied with `shutil.copyfile` once per `compare.py` run (`bench/compare.py:290`), before the AC2 output check (`check_outputs`) and before any timed run, not before each timed replay. Timing order within one run is the control, then all three `--validate` measurements, then all three `--replay` measurements (`compare`, `MODES`), so `dag-agent --replay` is timed right after `idiomatic --validate`.
 - At the end of every timed run, inside the measured window, GNU time writes peak RSS to a small file (`measure_once`, `-o rss_file`), and the script reads it back.
 
@@ -119,6 +119,28 @@ New observation, not conclusion: this pattern fits intermittent interference on 
 New observation, not conclusion: `idiomatic` (about 1.4 s; source: CI job summaries, e.g. 1,401 ms in run 50723807229) has never been flagged, while much smaller jumps flag the short processes: 0.6 ms and 1.0 ms for `dag-agent --replay`, 5.7 ms and 13 ms for `minimal` (the runs above that list both medians). This fits interference of a roughly absolute size, which a relative-only limit penalises for short processes. An "X % or Y ms, whichever is larger" criterion is a candidate for the spec to test.
 
 New observation, not conclusion: those four jumps grow with process length (about 1 ms or less on a process of about 3 ms, 6-13 ms on one of about 40 ms), which fits neither a purely relative nor a purely absolute limit. A single Y large enough to excuse 13 ms would hide a fourfold slowdown in `dag-agent --replay` (about 3 ms), so any absolute allowance may need to differ per row.
+
+## 09b — Stable replay timings: the fix
+
+**Goal:** from the data item 09 collects, decide why the stability check of `bench/compare.py` marks timings on unchanged code, and change the check only as far as that data justifies, or record that no change is justified.
+
+Settled before this item starts (`docs/specs/09-stable-replay-timings.md`, Decisions 09.1–09.8):
+- Depends on 09: its instrumentation (every sample uploaded with its start time, 90 days' retention, a `workflow_dispatch` trigger) must be merged first.
+- "Ten CI runs decide the hypotheses" (Decision 09.1; whether they all run on one commit with 09's instrumentation and today's check is item 09's Open question 1). "The analysis of the deciding runs (per-row statistics, sample timelines) is committed into the spec" (Decision 09.6; that this means this item's spec is item 09's Open question 4). The person starts the runs and passes their links; the artifacts expire after 90 days, so the analysis must be written before then.
+- "Stability is proven by ten further runs, separate from the deciding runs, with no row flagged. The deciding runs must not be reused to validate" (Decision 09.2; whether these runs are needed when no change is made is item 09's Open question 2).
+- "The 10 % rule may be replaced, but only by a rule fixed before the validation runs start, and AC6's ~0.3 ms limit for dag-agent --replay must hold" (Decision 09.3).
+- The benchmark steps may take at most 3 minutes longer per CI run (Decision 09.4).
+- If the data supports no change, this item records the evidence and the conclusion, rewords the stability table's explanation accordingly, and closes as `Done` (Decision 09.8).
+
+Acceptance criteria drafted in item 09's first review round and moved here (Decision 09.7), as inputs for this item's spec, not as approved text:
+- Findings: a verdict (supported, refuted, not decided by the data) for each hypothesis, with run links and numbers from the artifacts.
+- The change to the check cites, for each function or workflow step it changes, the finding that justifies it; a change with no supporting finding is not made.
+- No row flagged on an unchanged commit across the validation runs.
+- The first round's AC6, word for word: "AC6 — A real slowdown is still marked. For every row (control and all six), given two reports in which every sample of that row in the second report is 11 % slower than in the first and everything else is identical, the stability form marks that row and only that row. Given two identical reports, it marks nothing. (checked by: new tests in `tests/stable_timings.rs` that write synthetic reports to a temporary directory, run `python3 bench/compare.py stability A.json B.json`, and parse its output; skipped with a message when `python3` ≥ 3.11 is absent, as `tests/benchmarks.rs::minimal_baseline_matches_dag_agent` is)". The note that gave the 0.3 ms figure, word for word: "AC6 as drafted already narrows this: it requires an 11 % uniform slowdown to be marked in every row, so a per-row absolute allowance can be at most about 0.3 ms for `dag-agent --replay` (about 3 ms), and less for any shorter row; a larger allowance needs AC6 changed too."
+- The benchmark steps stay within the time budget.
+- `bench/README.md` and the stability output's header state the rule in numbers, and the output still ends with one line saying whether every timing is within it (`bench/compare.py:461`).
+
+To settle in the spec, unless item 09's Open question 6 answers it: is Decision 09.4's 3 minutes one budget shared by 09 and 09b (both measured against runs before 09), or 3 minutes for each item?
 
 ## 10 — Visible input truncation
 
