@@ -124,12 +124,12 @@ New observation, not conclusion: those four jumps grow with process length (abou
 
 **Goal:** from the data item 09 collects, decide why the stability check of `bench/compare.py` marks timings on unchanged code, and change the check only as far as that data justifies, or record that no change is justified.
 
-Settled before this item starts (`docs/specs/09-stable-replay-timings.md`, Decisions 09.1–09.11):
+Settled before this item starts (`docs/specs/09-stable-replay-timings.md`, Decisions 09.1–09.12):
 - Depends on 09: its instrumentation (every sample uploaded with its start time, 90 days' retention, a `workflow_dispatch` trigger) must be merged first.
 - "Ten CI runs decide the hypotheses" (Decision 09.1; confirmed in Decision 09.9: all on one commit with 09's instrumentation and today's check, after 09 is merged). "The analysis of the deciding runs (per-row statistics, sample timelines) is committed into the spec" (Decision 09.6; confirmed in Decision 09.9: this item's spec). The person starts the runs and passes their links; the artifacts expire after 90 days, so the analysis must be written before then.
 - "Stability is proven by ten further runs, separate from the deciding runs, with no row flagged. The deciding runs must not be reused to validate" (Decision 09.2; confirmed in Decision 09.9: needed only when this item changes the check).
 - "The 10 % rule may be replaced, but only by a rule fixed before the validation runs start, and AC6's ~0.3 ms limit for dag-agent --replay must hold" (Decision 09.3).
-- The benchmark steps may take at most 3 minutes longer per CI run (Decision 09.4), measured against the median duration of the same steps over the last five `master` CI runs before item 09, from the Actions API's step timings; 09 and 09b share one 3-minute budget; "the benchmark steps" are every step that runs `bench/compare.py` or uploads its reports (Decision 09.10). Item 09's spec records how much of the budget 09 used.
+- The benchmark steps may take at most 3 minutes longer per CI run (Decision 09.4), measured against the median duration of the same steps over the last five `master` CI runs before item 09, from the Actions API's step timings (only successful `push` runs on `master`, the five most recent whose head commit is item 09's branch point or an ancestor of it, Decision 09.12); 09 and 09b share one 3-minute budget; "the benchmark steps" are every step that runs `bench/compare.py` or uploads its reports (Decision 09.10). Item 09's spec records how much of the budget 09 used.
 - If the data supports no change, this item records the evidence and the conclusion, rewords the stability table's explanation accordingly, and closes as `Done` (Decision 09.8).
 
 Acceptance criteria drafted in item 09's first review round and moved here (Decision 09.7), as inputs for this item's spec, not as approved text:
