@@ -119,3 +119,15 @@ New observation, not conclusion: this pattern fits intermittent interference on 
 New observation, not conclusion: `idiomatic` (about 1.4 s; source: CI job summaries, e.g. 1,401 ms in run 50723807229) has never been flagged, while much smaller jumps flag the short processes: 0.6 ms and 1.0 ms for `dag-agent --replay`, 5.7 ms and 13 ms for `minimal` (the runs above that list both medians). This fits interference of a roughly absolute size, which a relative-only limit penalises for short processes. An "X % or Y ms, whichever is larger" criterion is a candidate for the spec to test.
 
 New observation, not conclusion: those four jumps grow with process length (about 1 ms or less on a process of about 3 ms, 6-13 ms on one of about 40 ms), which fits neither a purely relative nor a purely absolute limit. A single Y large enough to excuse 13 ms would hide a fourfold slowdown in `dag-agent --replay` (about 3 ms), so any absolute allowance may need to differ per row.
+
+## 10 — Visible input truncation
+
+**Goal:** never truncate silently: print a warning that names the node and both sizes (the document's and what was sent), and make the limit configurable per node, with the default unchanged.
+
+What the code shows today:
+- A node without inputs gets the `--input` document cut off after 8,000 characters (`MAX_DOCUMENT_CHARS`, `src/nodes/llm.rs:29`; `document_section`, `src/nodes/llm.rs:364`). The limit is a constant and counts characters, not bytes.
+- The person running the pipeline gets no warning. Only the model is told, by a line `[Document truncated at 8000 chars]` at the end of the document. The README states the limit (`README.md:189`).
+- Found while specifying ontoform's eval: a 12,563-byte ontology would lose about a third of its text.
+- The cache key covers the hash of the whole document but not the limit or the text that was sent (`ResponseCache::key_for`, `src/replay/mod.rs:275`). If the limit could be changed and the key stayed as it is, a run with another limit would replay the answer to the old, shorter text. Nodes that keep the default must keep today's keys, so that `ci/baseline.jsonl` still replays.
+
+To settle in the spec: whether a replay prints the warning too, and how the TUI shows it.
