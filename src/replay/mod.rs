@@ -1119,7 +1119,7 @@ mod tests {
         let (_dir, cache, _) = loaded_cache().await?;
         let response = NodeResponse::new("N");
         {
-            let mut put = Box::pin(cache.put(test_key("new"), &response));
+            let mut put = std::pin::pin!(cache.put(test_key("new"), &response));
             // The first poll starts the blocking write; then the node's
             // future is dropped, as by its timeout.
             let _ = futures::poll!(put.as_mut());
@@ -1149,7 +1149,7 @@ mod tests {
         std::fs::create_dir(&cache.path)?;
         let response = NodeResponse::new("N");
         {
-            let mut put = Box::pin(cache.put(test_key("new"), &response));
+            let mut put = std::pin::pin!(cache.put(test_key("new"), &response));
             // The first poll starts the blocking write, which then fails.
             let _ = futures::poll!(put.as_mut());
         }

@@ -168,6 +168,8 @@ Nodes present in only one run are listed as `  removed: <id>` or `+ added: <id>`
 
 Cache files written before per-node hashing have no format version. Their nodes are compared by cache key only and reported as `~ changed: <id>` without a reason, and `--diff` prints a note on stderr naming each such file. A cache file written by a newer dag-agent is refused by `--diff`, `--replay` and the TUI, with an error that says to upgrade.
 
+**Cache-key stability.** The cache-key derivation (what is hashed and how) is part of dag-agent's version contract: it changes only in a minor version (0.x → 0.(x+1)), never in a patch release, so recorded caches keep replaying across patch updates.
+
 ### Generate a Plan
 
 ```bash
